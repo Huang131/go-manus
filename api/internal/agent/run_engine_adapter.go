@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/Huang131/go-manus/api/internal/llm"
 	"github.com/Huang131/go-manus/api/internal/llmcore"
@@ -189,7 +190,14 @@ func waitingResult(plan *model.Plan, input service.RunExecutionInput) (service.R
 	if step == nil || step.UserQuestion == "" {
 		return service.RunExecutionResult{Kind: service.RunExecutionFailed, Error: fmt.Errorf("waiting flow has no question")}, nil
 	}
-	question := &model.RunMessage{ID: uuid.NewString(), SessionID: input.SessionID, RunID: input.RunID, Role: model.RoleAssistant, Content: step.UserQuestion}
+	question := &model.RunMessage{
+		ID:        uuid.NewString(),
+		SessionID: input.SessionID,
+		RunID:     input.RunID,
+		Role:      model.RoleAssistant,
+		Content:   step.UserQuestion,
+		CreatedAt: time.Now().UTC(),
+	}
 	snapshot.WaitingCheckpoint = &model.WaitingCheckpoint{QuestionMessageID: question.ID, StepID: step.ID, ResumeMode: model.ResumeModeContinueStep}
 	return service.RunExecutionResult{Kind: service.RunExecutionWaitingInput, Snapshot: snapshot, Question: question}, nil
 }

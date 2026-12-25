@@ -27,6 +27,7 @@ type applicationRunStoreStub struct {
 	historyLimit    int
 	historyOffset   int
 	getErr          error
+	onSubmitInput   func()
 }
 
 func (s *applicationRunStoreStub) Create(_ context.Context, input CreateRunInput) (*model.Run, error) {
@@ -38,6 +39,9 @@ func (s *applicationRunStoreStub) Create(_ context.Context, input CreateRunInput
 }
 
 func (s *applicationRunStoreStub) SubmitInput(_ context.Context, runID string, _ SubmitInputRequest) (*RunResume, error) {
+	if s.onSubmitInput != nil {
+		s.onSubmitInput()
+	}
 	s.submittedRun = runID
 	return s.resume, nil
 }
@@ -236,9 +240,13 @@ type attachmentLoaderStub struct {
 	seenFiles   []model.File
 	seenMessage string
 	result      []attachment.FileContext
+	onLoad      func()
 }
 
 func (s *attachmentLoaderStub) Load(_ context.Context, files []model.File, message string) []attachment.FileContext {
+	if s.onLoad != nil {
+		s.onLoad()
+	}
 	s.calls++
 	s.seenFiles = append([]model.File(nil), files...)
 	s.seenMessage = message
@@ -413,13 +421,18 @@ func TestRunApplicationServiceCreateRejectsAttachmentOutsideSession(t *testing.T
 }
 
 func TestRunApplicationServiceSubmitInputRestartsWithOwnedAttachmentContext(t *testing.T) {
+	var callOrder []string
 	store := &applicationRunStoreStub{
 		run: &model.Run{ID: "run-1", SessionID: "session-1", Status: model.RunStatusWaitingInput},
 		resume: &RunResume{Run: &model.Run{ID: "run-1", SessionID: "session-1", Status: model.RunStatusRunning}, StartExecution: true,
 			Messages: []llmcore.Message{{Role: model.RoleUser, ContentText: "补充信息"}}},
 	}
+	store.onSubmitInput = func() { callOrder = append(callOrder, "resume") }
 	executor := &applicationExecutorStub{}
-	loader := &attachmentLoaderStub{result: []attachment.FileContext{{Filename: "extra.txt", Content: "补充正文"}}}
+	loader := &attachmentLoaderStub{
+		result: []attachment.FileContext{{Filename: "extra.txt", Content: "补充正文"}},
+		onLoad: func() { callOrder = append(callOrder, "load_attachment_context") },
+	}
 	service := NewRunApplicationService(
 		store, nil, executor, sessionLookupStub{},
 		fileLookupStub{files: map[string]*model.File{"file-1": {ID: "file-1", SessionID: "session-1", Filename: "extra.txt"}}},
@@ -434,6 +447,9 @@ func TestRunApplicationServiceSubmitInputRestartsWithOwnedAttachmentContext(t *t
 	}
 	if result.Handle == nil || executor.startedRun != "run-1" || len(executor.contexts) != 1 || executor.contexts[0].Content != "补充正文" {
 		t.Fatalf("SubmitInput() did not restart with attachment context: %+v", executor)
+	}
+	if len(callOrder) != 2 || callOrder[0] != "load_attachment_context" || callOrder[1] != "resume" {
+		t.Fatalf("SubmitInput() call order = %v, want attachment context before persisting the answer", callOrder)
 	}
 }
 

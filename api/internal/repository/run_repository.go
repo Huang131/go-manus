@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/Huang131/go-manus/api/internal/infrastructure"
 	"github.com/Huang131/go-manus/api/internal/model"
@@ -24,6 +25,12 @@ type RunRecoveryStats struct {
 	Cancelled           int
 	InvalidWaitingInput int
 }
+
+// ErrExecutionLeaseLost 表示执行器已不再持有该 Run 的有效租约。
+var ErrExecutionLeaseLost = errors.New("run execution lease lost")
+
+// ErrExecutionCancelRequested 表示当前 lease owner 仍有效，但另一个实例已持久化取消请求。
+var ErrExecutionCancelRequested = errors.New("run execution cancellation requested")
 
 // ResumeWaitingInputOutcome 区分本次恢复、幂等重复和未发生状态迁移。
 //
@@ -65,6 +72,22 @@ type RunRepository interface {
 	WithTx(ctx context.Context, fn func(repo RunRepository) error) error
 }
 
+// ExecutionLeaseRepository 是跨实例执行器使用的可选租约能力。
+// 单独定义接口，保持只需要持久化生命周期的测试替身无需实现租约细节。
+type ExecutionLeaseRepository interface {
+	ClaimExecution(ctx context.Context, runID, owner string, leaseTTL time.Duration) (*model.Run, bool, error)
+	RenewExecution(ctx context.Context, runID, owner string, fence int64, leaseTTL time.Duration) (bool, error)
+	ReleaseExecution(ctx context.Context, runID, owner string, fence int64) (bool, error)
+	EnterWaitingInputWithLease(ctx context.Context, runID string, expectedRevision int, snapshot model.RunExecutionSnapshot, question *model.RunMessage, owner string, fence int64) (bool, error)
+	FinishTerminalWithLease(ctx context.Context, runID string, terminal TerminalTransition, final *model.RunMessage, owner string, fence int64) (bool, error)
+}
+
+// ExpiredRunRecoveryRepository 只处理已失去有效租约的执行，不检查 waiting_input 快照。
+// 周期扫描使用它，避免频繁锁住正在等待用户回答的 Run。
+type ExpiredRunRecoveryRepository interface {
+	RecoverExpiredRuns(ctx context.Context) (RunRecoveryStats, error)
+}
+
 // TerminalTransition 描述一次终态收敛的完整写入内容。
 // 状态、错误信息与最终消息必须在一个事务内提交，避免出现终态无回复或回复无终态。
 type TerminalTransition struct {
@@ -91,7 +114,7 @@ func (r *PostgresRunRepository) queryer() queryer {
 
 const runColumns = `id, session_id, status, idempotency_key, settings_snapshot, prompt_hash,
 	execution_snapshot, snapshot_revision, waiting_message_id, error_code, error_message,
-	started_at, finished_at, created_at, updated_at`
+	started_at, finished_at, execution_owner, execution_lease_until, execution_fence, created_at, updated_at`
 
 const runMessageColumns = `id, session_id, run_id, idempotency_key, reply_to_message_id, role, content, attachments, created_at`
 
@@ -293,11 +316,12 @@ func scanRun(s rowScanner) (*model.Run, error) {
 	var run model.Run
 	var settingsJSON, snapshotJSON []byte
 	var waitingMessageID, errorCode, errorMessage sql.NullString
-	var startedAt, finishedAt sql.NullTime
+	var startedAt, finishedAt, executionLeaseUntil sql.NullTime
+	var executionOwner sql.NullString
 	if err := s.Scan(
 		&run.ID, &run.SessionID, &run.Status, &run.IdempotencyKey, &settingsJSON, &run.PromptHash,
 		&snapshotJSON, &run.SnapshotRevision, &waitingMessageID, &errorCode, &errorMessage,
-		&startedAt, &finishedAt, &run.CreatedAt, &run.UpdatedAt,
+		&startedAt, &finishedAt, &executionOwner, &executionLeaseUntil, &run.ExecutionFence, &run.CreatedAt, &run.UpdatedAt,
 	); err != nil {
 		return nil, err
 	}
@@ -321,6 +345,12 @@ func scanRun(s rowScanner) (*model.Run, error) {
 	}
 	if finishedAt.Valid {
 		run.FinishedAt = &finishedAt.Time
+	}
+	if executionOwner.Valid {
+		run.ExecutionOwner = executionOwner.String
+	}
+	if executionLeaseUntil.Valid {
+		run.ExecutionLeaseUntil = &executionLeaseUntil.Time
 	}
 	return &run, nil
 }
@@ -429,21 +459,114 @@ func (r *PostgresRunRepository) TransitionStatus(ctx context.Context, id string,
 	return tag.RowsAffected() == 1, nil
 }
 
-// RecoverStaleRuns 收敛进程重启后不再有执行句柄的活跃 Run。
-// waiting_input 只有在快照和等待问题消息完整时才能恢复；损坏记录会被中断，避免永久占用 Session 的 active 槽位。
+// ClaimExecution 原子领取一次 Run 的执行权。
+// pending Run 会在领取时迁移为 running；running Run 只有在租约缺失或已过期时才能被接管。
+func (r *PostgresRunRepository) ClaimExecution(ctx context.Context, runID, owner string, leaseTTL time.Duration) (*model.Run, bool, error) {
+	if strings.TrimSpace(runID) == "" || strings.TrimSpace(owner) == "" {
+		return nil, false, fmt.Errorf("run id and execution owner are required")
+	}
+	if leaseTTL <= 0 {
+		return nil, false, fmt.Errorf("execution lease TTL must be positive")
+	}
+	run, err := scanRun(r.queryer().QueryRow(ctx, `
+		UPDATE runs
+		SET status = CASE WHEN status = 'pending' THEN 'running' ELSE status END,
+			execution_owner = $2,
+			execution_lease_until = CURRENT_TIMESTAMP(6) + $3::interval,
+			execution_fence = execution_fence + 1,
+			started_at = CASE WHEN status = 'pending' AND started_at IS NULL THEN CURRENT_TIMESTAMP(0) ELSE started_at END,
+			updated_at = CURRENT_TIMESTAMP(0)
+		WHERE id = $1
+		  AND (
+			status = 'pending'
+			OR (status = 'running' AND (execution_lease_until IS NULL OR execution_lease_until <= CURRENT_TIMESTAMP(6)))
+		  )
+		RETURNING `+runColumns+`
+	`, runID, owner, leaseTTL.String()))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return run, true, nil
+}
+
+// RenewExecution 仅允许当前 owner 和 fence 延长尚未失效的租约。
+func (r *PostgresRunRepository) RenewExecution(ctx context.Context, runID, owner string, fence int64, leaseTTL time.Duration) (bool, error) {
+	if leaseTTL <= 0 {
+		return false, fmt.Errorf("execution lease TTL must be positive")
+	}
+	var status model.RunStatus
+	err := r.queryer().QueryRow(ctx, `
+		UPDATE runs
+		SET execution_lease_until = CURRENT_TIMESTAMP(6) + $4::interval,
+			updated_at = CURRENT_TIMESTAMP(0)
+		WHERE id = $1 AND execution_owner = $2 AND execution_fence = $3
+		  AND status IN ('running', 'cancelling') AND execution_lease_until > CURRENT_TIMESTAMP(6)
+		RETURNING status
+	`, runID, owner, fence, leaseTTL.String()).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if status == model.RunStatusCancelling {
+		return false, ErrExecutionCancelRequested
+	}
+	return true, nil
+}
+
+// ReleaseExecution 释放当前执行器持有的租约，避免 waiting_input 或终态继续占用执行权。
+func (r *PostgresRunRepository) ReleaseExecution(ctx context.Context, runID, owner string, fence int64) (bool, error) {
+	tag, err := r.queryer().Exec(ctx, `
+		UPDATE runs
+		SET execution_owner = NULL, execution_lease_until = NULL, updated_at = CURRENT_TIMESTAMP(0)
+		WHERE id = $1 AND execution_owner = $2 AND execution_fence = $3
+	`, runID, owner, fence)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// RecoverStaleRuns 在应用启动时收敛遗留任务，并校验等待快照。
 func (r *PostgresRunRepository) RecoverStaleRuns(ctx context.Context) (RunRecoveryStats, error) {
+	return r.recoverStaleRuns(ctx, true)
+}
+
+// RecoverExpiredRuns 只回收失去有效租约的活跃 Run，供周期扫描调用。
+func (r *PostgresRunRepository) RecoverExpiredRuns(ctx context.Context) (RunRecoveryStats, error) {
+	return r.recoverStaleRuns(ctx, false)
+}
+
+func (r *PostgresRunRepository) recoverStaleRuns(ctx context.Context, validateWaitingInput bool) (RunRecoveryStats, error) {
+	recoveryCode := "process_restarted"
+	recoveryMessage := "execution interrupted by process restart"
+	if !validateWaitingInput {
+		recoveryCode = "execution_lease_expired"
+		recoveryMessage = "execution lease expired without an active owner"
+	}
 	var stats RunRecoveryStats
 	err := r.WithTx(ctx, func(repo RunRepository) error {
 		bound := repo.(*PostgresRunRepository)
 		interrupted, err := bound.queryer().Exec(ctx, `
 			UPDATE runs
 			SET status = 'interrupted',
-				error_code = 'process_restarted',
-				error_message = 'execution interrupted by process restart',
+				execution_owner = NULL,
+				execution_lease_until = NULL,
+				error_code = $1,
+				error_message = $2,
 				finished_at = CURRENT_TIMESTAMP(0),
 				updated_at = CURRENT_TIMESTAMP(0)
 			WHERE status IN ('pending', 'running')
-		`)
+			  AND (execution_lease_until IS NULL OR execution_lease_until <= CURRENT_TIMESTAMP(6))
+			  AND (
+				(status = 'pending' AND created_at <= CURRENT_TIMESTAMP(6) - INTERVAL '30 seconds')
+				OR (status = 'running' AND updated_at <= CURRENT_TIMESTAMP(6) - INTERVAL '30 seconds')
+			  )
+		`, recoveryCode, recoveryMessage)
 		if err != nil {
 			return err
 		}
@@ -452,23 +575,28 @@ func (r *PostgresRunRepository) RecoverStaleRuns(ctx context.Context) (RunRecove
 		cancelled, err := bound.queryer().Exec(ctx, `
 			UPDATE runs
 			SET status = 'cancelled',
-				error_code = 'process_restarted',
-				error_message = 'cancellation completed after process restart',
+				execution_owner = NULL,
+				execution_lease_until = NULL,
+				error_code = $1,
+				error_message = $2,
 				finished_at = CURRENT_TIMESTAMP(0),
 				updated_at = CURRENT_TIMESTAMP(0)
 			WHERE status = 'cancelling'
-		`)
+			  AND (execution_lease_until IS NULL OR execution_lease_until <= CURRENT_TIMESTAMP(6))
+		`, recoveryCode, recoveryMessage)
 		if err != nil {
 			return err
 		}
 		stats.Cancelled = int(cancelled.RowsAffected())
 
-		invalidWaiting, err := bound.recoverInvalidWaitingRuns(ctx)
-		if err != nil {
-			return err
+		if validateWaitingInput {
+			invalidWaiting, err := bound.recoverInvalidWaitingRuns(ctx)
+			if err != nil {
+				return err
+			}
+			stats.InvalidWaitingInput = invalidWaiting
+			stats.Interrupted += invalidWaiting
 		}
-		stats.InvalidWaitingInput = invalidWaiting
-		stats.Interrupted += invalidWaiting
 		return nil
 	})
 	if err != nil {
@@ -529,6 +657,8 @@ func (r *PostgresRunRepository) recoverInvalidWaitingRuns(ctx context.Context) (
 	result, err := r.queryer().Exec(ctx, `
 			UPDATE runs
 			SET status = 'interrupted',
+				execution_owner = NULL,
+				execution_lease_until = NULL,
 				error_code = 'invalid_waiting_input_snapshot',
 				error_message = 'waiting input snapshot is invalid and cannot be resumed after process restart',
 				waiting_message_id = NULL,
@@ -579,6 +709,15 @@ func validatePersistedWaitingRun(run persistedWaitingRun) error {
 
 // EnterWaitingInput 原子持久化可恢复快照、问题消息和 waiting_input 状态。
 func (r *PostgresRunRepository) EnterWaitingInput(ctx context.Context, runID string, expectedRevision int, snapshot model.RunExecutionSnapshot, question *model.RunMessage) (bool, error) {
+	return r.enterWaitingInput(ctx, runID, expectedRevision, snapshot, question, "", 0, false)
+}
+
+// EnterWaitingInputWithLease 在当前执行租约仍有效时写入 waiting_input，并释放租约。
+func (r *PostgresRunRepository) EnterWaitingInputWithLease(ctx context.Context, runID string, expectedRevision int, snapshot model.RunExecutionSnapshot, question *model.RunMessage, owner string, fence int64) (bool, error) {
+	return r.enterWaitingInput(ctx, runID, expectedRevision, snapshot, question, owner, fence, true)
+}
+
+func (r *PostgresRunRepository) enterWaitingInput(ctx context.Context, runID string, expectedRevision int, snapshot model.RunExecutionSnapshot, question *model.RunMessage, owner string, fence int64, requireLease bool) (bool, error) {
 	if err := snapshot.ValidateWaitingInput(); err != nil {
 		return false, err
 	}
@@ -605,10 +744,14 @@ func (r *PostgresRunRepository) EnterWaitingInput(ctx context.Context, runID str
 		var sessionID string
 		err = bound.queryer().QueryRow(ctx, `
 			UPDATE runs
-			SET status = $2, execution_snapshot = $3, snapshot_revision = $4, waiting_message_id = $5, updated_at = CURRENT_TIMESTAMP(0)
+			SET status = $2, execution_snapshot = $3, snapshot_revision = $4, waiting_message_id = $5,
+				execution_owner = CASE WHEN $7::boolean THEN NULL ELSE execution_owner END,
+				execution_lease_until = CASE WHEN $7::boolean THEN NULL ELSE execution_lease_until END,
+				updated_at = CURRENT_TIMESTAMP(0)
 			WHERE id = $1 AND status = 'running' AND snapshot_revision = $6
+			  AND ($7::boolean = false OR (execution_owner = $8 AND execution_fence = $9 AND execution_lease_until > CURRENT_TIMESTAMP(6)))
 			RETURNING session_id
-		`, runID, model.RunStatusWaitingInput, snapshotJSON, snapshot.SnapshotRevision, question.ID, expectedRevision).Scan(&sessionID)
+		`, runID, model.RunStatusWaitingInput, snapshotJSON, snapshot.SnapshotRevision, question.ID, expectedRevision, requireLease, owner, fence).Scan(&sessionID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -697,6 +840,15 @@ func (r *PostgresRunRepository) ResumeWaitingInput(ctx context.Context, runID st
 // FinishTerminal 原子写入 Run 终态和可选的最终助手消息。
 // 条件更新阻止取消后的迟到成功/失败覆盖；消息插入失败会回滚状态迁移。
 func (r *PostgresRunRepository) FinishTerminal(ctx context.Context, runID string, terminal TerminalTransition, final *model.RunMessage) (bool, error) {
+	return r.finishTerminal(ctx, runID, terminal, final, "", 0, false)
+}
+
+// FinishTerminalWithLease 仅允许当前执行租约和 fence 写入终态，并在成功后释放租约。
+func (r *PostgresRunRepository) FinishTerminalWithLease(ctx context.Context, runID string, terminal TerminalTransition, final *model.RunMessage, owner string, fence int64) (bool, error) {
+	return r.finishTerminal(ctx, runID, terminal, final, owner, fence, true)
+}
+
+func (r *PostgresRunRepository) finishTerminal(ctx context.Context, runID string, terminal TerminalTransition, final *model.RunMessage, owner string, fence int64, requireLease bool) (bool, error) {
 	if !terminal.Status.IsTerminal() {
 		return false, fmt.Errorf("terminal status required, got %q", terminal.Status)
 	}
@@ -727,10 +879,13 @@ func (r *PostgresRunRepository) FinishTerminal(ctx context.Context, runID string
 			UPDATE runs
 			SET status = $2, execution_snapshot = $3, snapshot_revision = $4,
 				error_code = NULLIF($5, ''), error_message = NULLIF($6, ''),
+				execution_owner = NULL,
+				execution_lease_until = NULL,
 				finished_at = CURRENT_TIMESTAMP(0), updated_at = CURRENT_TIMESTAMP(0)
 			WHERE id = $1 AND status = ANY($7::varchar[])
+			  AND ($8::boolean = false OR (execution_owner = $9 AND execution_fence = $10 AND execution_lease_until > CURRENT_TIMESTAMP(6)))
 			RETURNING session_id
-		`, runID, terminal.Status, snapshotJSON, terminal.Snapshot.SnapshotRevision, terminal.ErrorCode, terminal.ErrorMessage, from).Scan(&sessionID)
+		`, runID, terminal.Status, snapshotJSON, terminal.Snapshot.SnapshotRevision, terminal.ErrorCode, terminal.ErrorMessage, from, requireLease, owner, fence).Scan(&sessionID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}

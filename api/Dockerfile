@@ -45,7 +45,9 @@ RUN apk add --no-cache \
     && \
     # 安装 uv（快速 Python 包管理器，支持 uvx 运行 MCP 服务器）
     curl -LsSf https://astral.sh/uv/install.sh | sh && \
-    ln -s /root/.local/bin/uv /usr/local/bin/uv && \
+    cp /root/.local/bin/uv /usr/local/bin/uv && \
+    cp /root/.local/bin/uvx /usr/local/bin/uvx && \
+    chmod 755 /usr/local/bin/uv /usr/local/bin/uvx && \
     # 创建非 root 用户
     adduser -D -g '' appuser
 

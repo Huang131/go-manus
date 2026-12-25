@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { fileApi } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Download, FileText, X } from 'lucide-react'
@@ -55,12 +55,19 @@ export function FilePreviewPanel({ file, sessionId, onClose }: FilePreviewPanelP
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [imageUrl, setImageUrl] = useState<string | null>(null)
+  // 文件切换时，旧请求可能晚于新请求返回。用递增序号丢弃过期响应。
+  const requestGenerationRef = useRef(0)
 
   const fileType = file ? isSupportedFileType(file.extension) : { type: 'unsupported' as const }
 
   // 加载文件内容
   const loadFileContent = useCallback(async (fileId: string, type: 'text' | 'image' | 'unsupported') => {
+    const generation = ++requestGenerationRef.current
     if (type === 'unsupported') {
+      setLoading(false)
+      setError(null)
+      setContent(null)
+      setImageUrl(null)
       return
     }
 
@@ -70,23 +77,33 @@ export function FilePreviewPanel({ file, sessionId, onClose }: FilePreviewPanelP
     setImageUrl(null)
 
     try {
+      const blob = await fileApi.downloadFile(fileId, sessionId)
+      if (requestGenerationRef.current !== generation) return
+
       if (type === 'image') {
         // 图片类型：生成预览 URL
-        const blob = await fileApi.downloadFile(fileId, sessionId)
         const url = URL.createObjectURL(blob)
+        if (requestGenerationRef.current !== generation) {
+          URL.revokeObjectURL(url)
+          return
+        }
         setImageUrl(url)
       } else {
         // 文本类型：读取内容
-        const blob = await fileApi.downloadFile(fileId, sessionId)
         const text = await blob.text()
+        if (requestGenerationRef.current !== generation) return
         setContent(text)
       }
     } catch (err) {
+      // 切换文件后，旧请求的失败也不能覆盖当前预览或弹出错误。
+      if (requestGenerationRef.current !== generation) return
       const msg = err instanceof Error ? err.message : '加载文件内容失败'
       setError(msg)
       toast.error(msg)
     } finally {
-      setLoading(false)
+      if (requestGenerationRef.current === generation) {
+        setLoading(false)
+      }
     }
   }, [sessionId])
 
@@ -116,9 +133,12 @@ export function FilePreviewPanel({ file, sessionId, onClose }: FilePreviewPanelP
     if (file && file.id) {
       loadFileContent(file.id, fileType.type)
     }
+    // file 变为 null 时组件可能仍挂载，也要让旧下载和 blob.text() 失效。
+    return () => {
+      requestGenerationRef.current += 1
+    }
   }, [file, fileType.type, loadFileContent])
 
-  // 清理函数：关闭时释放资源
   useEffect(() => {
     return () => {
       if (imageUrl) {

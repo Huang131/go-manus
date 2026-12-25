@@ -22,10 +22,23 @@ type fakeRunStore struct {
 	transitionCalls int
 	terminal        repository.TerminalTransition
 	recoveryStats   repository.RunRecoveryStats
+	recoveryCalls   int
 }
 
 func (f *fakeRunStore) RecoverStaleRuns(context.Context) (repository.RunRecoveryStats, error) {
+	f.recoveryCalls++
 	return f.recoveryStats, nil
+}
+
+type expiredRunStoreStub struct {
+	*fakeRunStore
+	expiredStats repository.RunRecoveryStats
+	expiredCalls int
+}
+
+func (f *expiredRunStoreStub) RecoverExpiredRuns(context.Context) (repository.RunRecoveryStats, error) {
+	f.expiredCalls++
+	return f.expiredStats, nil
 }
 
 func (f *fakeRunStore) CreateWithInitialMessage(_ context.Context, run *model.Run, initial *model.RunMessage) (*model.Run, bool, error) {
@@ -81,9 +94,6 @@ type transitionNoRefreshStore struct {
 
 func (f *transitionNoRefreshStore) GetByID(_ context.Context, id string) (*model.Run, error) {
 	f.getCalls++
-	if f.getCalls > 1 {
-		return nil, errors.New("unexpected refresh after transition")
-	}
 	return f.fakeRunStore.GetByID(context.Background(), id)
 }
 
@@ -388,6 +398,22 @@ func TestRunServiceRecoversStaleRunsAfterRestart(t *testing.T) {
 	require.Equal(t, store.recoveryStats, stats)
 }
 
+func TestRunServiceRecoverExpiredExecutionsUsesNarrowStoreMethod(t *testing.T) {
+	store := &expiredRunStoreStub{
+		fakeRunStore: &fakeRunStore{},
+		expiredStats: repository.RunRecoveryStats{Interrupted: 1},
+	}
+	recoverer, ok := NewRunService(store).(ExpiredRunRecoverer)
+	require.True(t, ok)
+
+	stats, err := recoverer.RecoverExpiredExecutions(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, store.expiredStats, stats)
+	assert.Equal(t, 1, store.expiredCalls)
+	assert.Zero(t, store.recoveryCalls, "periodic recovery must not call the full startup scan")
+}
+
 func TestRunServiceSubmitInputRebuildsContextAndResumesWaitingRun(t *testing.T) {
 	store, _, _ := waitingRunFixture()
 	svc := NewRunService(store)
@@ -510,8 +536,12 @@ func TestRunServiceCancelAndReconcileAreIdempotent(t *testing.T) {
 	}
 }
 
-func TestRunServiceRequestCancelReturnsCommittedStateWithoutRefresh(t *testing.T) {
+func TestRunServiceRequestCancelReturnsCommittedStateAfterRefresh(t *testing.T) {
 	base, _, _ := waitingRunFixture()
+	leaseUntil := time.Now().UTC().Add(time.Minute)
+	base.run.ExecutionOwner = "worker-a"
+	base.run.ExecutionLeaseUntil = &leaseUntil
+	base.run.ExecutionFence = 7
 	store := &transitionNoRefreshStore{fakeRunStore: *base}
 
 	run, err := NewRunService(store).RequestCancel(context.Background(), "run-1")
@@ -519,7 +549,9 @@ func TestRunServiceRequestCancelReturnsCommittedStateWithoutRefresh(t *testing.T
 	require.NoError(t, err)
 	require.NotNil(t, run)
 	require.Equal(t, model.RunStatusCancelling, run.Status)
-	require.Equal(t, 1, store.getCalls)
+	require.Equal(t, "worker-a", run.ExecutionOwner)
+	require.Equal(t, int64(7), run.ExecutionFence)
+	require.Equal(t, 2, store.getCalls)
 }
 
 func TestRunServiceReconcileCancellingReturnsCommittedStateWithoutRefresh(t *testing.T) {

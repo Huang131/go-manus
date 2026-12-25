@@ -222,7 +222,7 @@ func TestRunEndpoint_SuccessStreamsOrderedEvents(t *testing.T) {
 	sessionID := createSessionWithServer(t, app.Engine)
 	defer CleanupSessionWithDB(t, app.Postgres, sessionID)
 
-	w := postJSONWithServer(t, app.Engine, "/api/sessions/"+sessionID+"/runs", map[string]any{"message": "请回答测试请求"})
+	w := postJSONWithServer(t, app.Engine, "/api/sessions/"+sessionID+"/runs", map[string]any{"message": "请回答测试请求", "idempotency_key": "chat-success-1"})
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	runID := runIDFromCreateResponse(t, w.Body.Bytes())
 

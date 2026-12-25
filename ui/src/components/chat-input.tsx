@@ -148,6 +148,8 @@ export const ChatInput = forwardRef<ChatInputRef, ChatInputProps>(
     }
 
     const handleSend = async () => {
+      // 快捷键不会经过发送按钮的 disabled 属性，运行中必须在这里再次拦截。
+      if (sending || disabled || isRunning) return
       const trimmedMessage = inputValue.trim()
       
       // 验证消息不为空

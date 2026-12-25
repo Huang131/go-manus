@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Huang131/go-manus/api/internal/agent/attachment"
 	toolspkg "github.com/Huang131/go-manus/api/internal/agent/tools"
@@ -146,6 +147,9 @@ func TestPlannerEngineAdapterWaitingInputBuildsResumableQuestion(t *testing.T) {
 	}
 	if result.Question.RunID != "run-1" || result.Question.SessionID != "session-1" {
 		t.Fatalf("question ownership = %+v", result.Question)
+	}
+	if result.Question.CreatedAt.IsZero() || result.Question.CreatedAt.After(time.Now().UTC().Add(time.Second)) {
+		t.Fatalf("question CreatedAt = %v, want current UTC timestamp", result.Question.CreatedAt)
 	}
 	if result.Snapshot.SnapshotRevision != 1 {
 		t.Fatalf("snapshot revision = %d, want 1", result.Snapshot.SnapshotRevision)

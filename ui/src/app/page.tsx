@@ -5,6 +5,7 @@ import {useRouter} from 'next/navigation'
 import {ChatInput, type ChatInputRef} from '@/components/chat-input'
 import {SuggestedQuestions} from '@/components/suggested-questions'
 import {sessionApi} from '@/lib/api/session'
+import {runApi} from '@/lib/api/run'
 import type {FileInfo} from '@/lib/api/types'
 import {toast} from 'sonner'
 
@@ -12,6 +13,11 @@ export default function Page() {
   const router = useRouter()
   const chatInputRef = useRef<ChatInputRef>(null)
   const [sending, setSending] = useState(false)
+  const pendingSendRef = useRef<{
+    fingerprint: string
+    sessionId?: string
+    key: string
+  } | null>(null)
 
   const handleQuestionClick = (question: string) => {
     chatInputRef.current?.setInputText(question)
@@ -21,20 +27,27 @@ export default function Page() {
     if (sending) return
 
     setSending(true)
+    const attachments = files.map((file) => file.id)
+    const fingerprint = JSON.stringify({ message, attachments, modelId: modelId || '' })
+    const pending: NonNullable<typeof pendingSendRef.current> = pendingSendRef.current?.fingerprint === fingerprint
+      ? pendingSendRef.current
+      : { fingerprint, key: crypto.randomUUID() }
+    pendingSendRef.current = pending
 
     try {
-      // 1. 创建新会话
-      const session = await sessionApi.createSession()
-      const sessionId = session.id
+      // 复用本次未确认发送对应的 Session 和 key。Run 创建可能已经在服务端
+      // 成功，只是响应丢失。新的 key 会把重试误当成另一项任务。
+      let sessionId = pending.sessionId
+      if (!sessionId) {
+        const session = await sessionApi.createSession()
+        sessionId = session.id
+        pending.sessionId = sessionId
+      }
 
-      // 2. 将消息数据编码到 URL，在详情页发送
-      const attachments = files.map((file) => file.id)
-      const payload = JSON.stringify({ message, attachments, model_id: modelId })
-      // 使用 Base64 编码避免 URL 特殊字符问题
-      const encoded = btoa(encodeURIComponent(payload))
-      
-      // 3. 跳转到详情页，携带编码后的初始消息
-      router.push(`/sessions/${sessionId}?init=${encoded}`)
+      // 创建 Run 后再跳转，避免把用户正文放进地址栏、历史记录和代理日志。
+      await runApi.create(sessionId, message, attachments, modelId, pending.key)
+      pendingSendRef.current = null
+      router.push(`/sessions/${sessionId}`)
       
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : '创建会话失败'

@@ -22,7 +22,7 @@ export const runApi = {
     key = idempotencyKey(),
   ): Promise<Run> => post<Run>(
     `/sessions/${sessionId}/runs`,
-    { message, attachments, ...(modelId ? { model_id: modelId } : {}) },
+    { idempotency_key: key, message, attachments, ...(modelId ? { model_id: modelId } : {}) },
     { headers: { "Idempotency-Key": key } },
   ),
 

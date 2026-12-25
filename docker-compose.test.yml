@@ -11,6 +11,17 @@ services:
       - "${API_TEST_POSTGRES_PORT:-15432}:5432"
     volumes:
       - postgres_test_data:/var/lib/postgresql/data
+      # 首次创建测试数据库时自动按顺序应用迁移；test-env-up.sh 仍会再次执行，
+      # 便于复用已有 volume 并确保新增迁移在旧环境中生效。
+      - ./api/migrations/001_create_sessions.sql:/docker-entrypoint-initdb.d/001_create_sessions.sql:ro
+      - ./api/migrations/002_create_files.sql:/docker-entrypoint-initdb.d/002_create_files.sql:ro
+      - ./api/migrations/003_create_app_configs.sql:/docker-entrypoint-initdb.d/003_create_app_configs.sql:ro
+      - ./api/migrations/004_create_llm_models.sql:/docker-entrypoint-initdb.d/004_create_llm_models.sql:ro
+      - ./api/migrations/005_normalize_agent_settings.sql:/docker-entrypoint-initdb.d/005_normalize_agent_settings.sql:ro
+      - ./api/migrations/006_create_runs_and_messages.sql:/docker-entrypoint-initdb.d/006_create_runs_and_messages.sql:ro
+      - ./api/migrations/007_remove_legacy_session_execution.sql:/docker-entrypoint-initdb.d/007_remove_legacy_session_execution.sql:ro
+      - ./api/migrations/008_create_run_trace_events.sql:/docker-entrypoint-initdb.d/008_create_run_trace_events.sql:ro
+      - ./api/migrations/009_add_run_execution_lease.sql:/docker-entrypoint-initdb.d/009_add_run_execution_lease.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d manus_test"]
       interval: 2s

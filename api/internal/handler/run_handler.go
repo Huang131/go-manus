@@ -14,7 +14,6 @@ import (
 	"github.com/Huang131/go-manus/api/internal/service"
 	"github.com/Huang131/go-manus/api/pkg/response"
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 )
 
 // RunHandler 暴露 Run 生命周期和实时事件 API。
@@ -28,9 +27,10 @@ func NewRunHandler(app service.RunApplicationService, events service.RunEventRea
 }
 
 type createRunRequest struct {
-	Message     string   `json:"message"`
-	Attachments []string `json:"attachments,omitempty"`
-	ModelID     string   `json:"model_id,omitempty"`
+	IdempotencyKey string   `json:"idempotency_key,omitempty"`
+	Message        string   `json:"message"`
+	Attachments    []string `json:"attachments,omitempty"`
+	ModelID        string   `json:"model_id,omitempty"`
 }
 
 type submitRunInputRequest struct {
@@ -41,7 +41,7 @@ type submitRunInputRequest struct {
 	ModelID          string   `json:"model_id,omitempty"`
 }
 
-// Create 创建一次顶层 Run；幂等键优先读取请求头，也接受 JSON 字段。
+// Create 创建一次顶层 Run；请求头和 JSON 都可传幂等键，但两者必须一致。
 func (h *RunHandler) Create(c *gin.Context) {
 	if h == nil || h.app == nil {
 		response.FromError(c, apperr.FailedPrecondition("run service is not configured"))
@@ -56,9 +56,10 @@ func (h *RunHandler) Create(c *gin.Context) {
 		response.FromError(c, apperr.BadRequest("message is required"))
 		return
 	}
-	key := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
-	if key == "" {
-		key = uuid.NewString()
+	key, err := resolveIdempotencyKey(c.GetHeader("Idempotency-Key"), req.IdempotencyKey)
+	if err != nil {
+		response.FromError(c, err)
+		return
 	}
 	ctx := c.Request.Context()
 	if strings.TrimSpace(req.ModelID) != "" {
@@ -86,12 +87,9 @@ func (h *RunHandler) SubmitInput(c *gin.Context) {
 		response.FromError(c, apperr.BadRequest("invalid run input request"))
 		return
 	}
-	key := strings.TrimSpace(req.IdempotencyKey)
-	if key == "" {
-		key = strings.TrimSpace(c.GetHeader("Idempotency-Key"))
-	}
-	if key == "" {
-		response.FromError(c, apperr.BadRequest("idempotency key is required"))
+	key, err := resolveIdempotencyKey(c.GetHeader("Idempotency-Key"), req.IdempotencyKey)
+	if err != nil {
+		response.FromError(c, err)
 		return
 	}
 	ctx := c.Request.Context()
@@ -107,6 +105,22 @@ func (h *RunHandler) SubmitInput(c *gin.Context) {
 		return
 	}
 	response.Success(c, result.Run)
+}
+
+func resolveIdempotencyKey(headerValue, bodyValue string) (string, error) {
+	headerKey := strings.TrimSpace(headerValue)
+	bodyKey := strings.TrimSpace(bodyValue)
+	if headerKey != "" && bodyKey != "" && headerKey != bodyKey {
+		return "", apperr.BadRequest("idempotency key in header and body must match")
+	}
+	key := headerKey
+	if key == "" {
+		key = bodyKey
+	}
+	if key == "" {
+		return "", apperr.BadRequest("idempotency key is required")
+	}
+	return key, nil
 }
 
 func (h *RunHandler) Get(c *gin.Context) {

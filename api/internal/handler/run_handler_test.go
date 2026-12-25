@@ -118,6 +118,49 @@ func TestRunHandlerCreateUsesIdempotencyHeaderAndSessionRouteParam(t *testing.T)
 	require.False(t, hasHandle, "Run API must not expose internal execution handles")
 }
 
+func TestRunHandlerCreateAcceptsJSONIdempotencyKey(t *testing.T) {
+	app := &runHandlerAppStub{}
+	router := setupRouter()
+	router.POST("/sessions/:id/runs", NewRunHandler(app, nil).Create)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/sessions/session-1/runs", strings.NewReader(`{"idempotency_key":"body-key","message":"分析"}`))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, "body-key", app.created.IdempotencyKey)
+}
+
+func TestRunHandlerCreateRejectsConflictingIdempotencyKeys(t *testing.T) {
+	app := &runHandlerAppStub{}
+	router := setupRouter()
+	router.POST("/sessions/:id/runs", NewRunHandler(app, nil).Create)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/sessions/session-1/runs", strings.NewReader(`{"idempotency_key":"body-key","message":"分析"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", "header-key")
+	router.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Empty(t, app.created.IdempotencyKey)
+}
+
+func TestRunHandlerCreateRequiresIdempotencyKey(t *testing.T) {
+	app := &runHandlerAppStub{}
+	router := setupRouter()
+	router.POST("/sessions/:id/runs", NewRunHandler(app, nil).Create)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/sessions/session-1/runs", strings.NewReader(`{"message":"分析"}`))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Empty(t, app.created.IdempotencyKey)
+}
+
 func TestRunHandlerEventsPassesLastEventIDAndWritesSSEID(t *testing.T) {
 	app := &runHandlerAppStub{}
 	events := &runHandlerEventsStub{}

@@ -255,6 +255,22 @@ func (m *A2AClientManager) pollUntilSettled(ctx context.Context, client *A2AClie
 	defer cancel()
 
 	current := task
+	// 本地 Run 被取消或轮询超时后，尽力通知远端终止任务。取消请求使用
+	// 独立的短超时上下文，不能复用已经 Done 的 pollCtx。远端取消失败只记录日志，
+	// 不覆盖本地已经确定的取消或超时结果。
+	defer func() {
+		if pollCtx.Err() == nil || current == nil || current.ID == "" ||
+			isTerminalA2AState(current.Status.State) || isInputRequiredA2AState(current.Status.State) {
+			return
+		}
+		cancelCtx, cancelRemote := context.WithTimeout(context.WithoutCancel(ctx), a2aCancelTimeout)
+		defer cancelRemote()
+		if _, err := client.CancelTask(cancelCtx, endpoint, current.ID); err != nil {
+			logger.Warn("本地取消后无法取消远程 A2A 任务",
+				logger.String("task_id", current.ID), logger.Err(err))
+		}
+	}()
+
 	for {
 		switch {
 		case isTerminalA2AState(current.Status.State):

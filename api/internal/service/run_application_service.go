@@ -179,6 +179,8 @@ func (s *defaultRunApplicationService) Create(ctx context.Context, input CreateA
 	if strings.TrimSpace(promptHash) == "" {
 		return nil, apperr.FailedPrecondition("prompt catalog is unavailable")
 	}
+	// 先准备首轮附件上下文，再持久化 Run，避免执行入场期间的耗时读取占用领取宽限。
+	attachmentContexts := s.loadAttachments(ctx, files, input.Content)
 	run, err := s.runs.Create(ctx, CreateRunInput{
 		SessionID: input.SessionID, IdempotencyKey: input.IdempotencyKey,
 		SettingsSnapshot: settingsSnapshot, PromptHash: promptHash,
@@ -192,7 +194,7 @@ func (s *defaultRunApplicationService) Create(ctx context.Context, input CreateA
 	}
 	handle, err := s.startExecution(ctx, run.ID, []llmcore.Message{{
 		Role: model.RoleUser, ContentText: input.Content, Attachments: append([]string(nil), input.AttachmentIDs...),
-	}}, files, input.Content)
+	}}, attachmentContexts)
 	if err != nil {
 		return nil, err
 	}
@@ -232,6 +234,8 @@ func (s *defaultRunApplicationService) SubmitInput(ctx context.Context, runID st
 			return s.submitAppliedInput(ctx, runID, input)
 		}
 	}
+	// 用户回答落库会把 Run 改回 running。先准备附件上下文，缩短无租约状态的间隔。
+	attachmentContexts := s.loadAttachments(ctx, files, input.Content)
 	resume, err := s.runs.SubmitInput(ctx, runID, input)
 	if err != nil {
 		return nil, err
@@ -242,7 +246,7 @@ func (s *defaultRunApplicationService) SubmitInput(ctx context.Context, runID st
 	if !resume.StartExecution {
 		return &ApplicationRun{Run: resume.Run}, nil
 	}
-	handle, err := s.startExecution(ctx, runID, resume.Messages, files, input.Content)
+	handle, err := s.startExecution(ctx, runID, resume.Messages, attachmentContexts)
 	if err != nil {
 		return nil, err
 	}
@@ -425,9 +429,7 @@ func (s *defaultRunApplicationService) startExecution(
 	ctx context.Context,
 	runID string,
 	messages []llmcore.Message,
-	files []model.File,
-	message string,
+	contexts []attachment.FileContext,
 ) (*RunExecutionHandle, error) {
-	contexts := s.loadAttachments(ctx, files, message)
 	return s.executor.Start(context.WithoutCancel(ctx), runID, messages, contexts)
 }

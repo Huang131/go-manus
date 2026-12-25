@@ -32,6 +32,29 @@ type runStore interface {
 	FinishTerminal(ctx context.Context, runID string, terminal repository.TerminalTransition, final *model.RunMessage) (bool, error)
 }
 
+// ErrExecutionLeaseUnsupported 表示底层仓储尚未提供跨实例执行租约能力。
+// 仅用于兼容内存测试替身，生产 PostgreSQL 仓储必须实现该能力。
+var ErrExecutionLeaseUnsupported = errors.New("execution lease is unsupported")
+
+// ErrExecutionLeaseLost 表示执行器已失去数据库中的 owner/fence 执行权。
+var ErrExecutionLeaseLost = repository.ErrExecutionLeaseLost
+
+// ErrExecutionCancelRequested 表示当前租约 owner 观察到跨实例持久化的取消请求。
+var ErrExecutionCancelRequested = repository.ErrExecutionCancelRequested
+
+type executionLeaseStore interface {
+	repository.ExecutionLeaseRepository
+}
+
+type expiredRunRecoveryStore interface {
+	repository.ExpiredRunRecoveryRepository
+}
+
+// ExpiredRunRecoverer 是周期回收调度器需要的最小服务能力。
+type ExpiredRunRecoverer interface {
+	RecoverExpiredExecutions(ctx context.Context) (repository.RunRecoveryStats, error)
+}
+
 // RunService 是 Run 聚合的唯一业务入口。
 //
 // 3C 只负责持久化用例和状态约束，不启动 Engine、不管理进程内 cancel 句柄，也不发布事件。
@@ -51,6 +74,11 @@ type RunService interface {
 	ReconcileCancelling(ctx context.Context, id string) (*model.Run, error)
 	SaveWaitingInput(ctx context.Context, runID string, snapshot model.RunExecutionSnapshot, question *model.RunMessage) error
 	Finish(ctx context.Context, runID string, result RunExecutionResult) error
+	ClaimExecution(ctx context.Context, runID, owner string, leaseTTL time.Duration) (*model.Run, bool, error)
+	RenewExecution(ctx context.Context, runID, owner string, fence int64, leaseTTL time.Duration) (bool, error)
+	ReleaseExecution(ctx context.Context, runID, owner string, fence int64) (bool, error)
+	SaveWaitingInputWithLease(ctx context.Context, runID string, snapshot model.RunExecutionSnapshot, question *model.RunMessage, owner string, fence int64) error
+	FinishWithLease(ctx context.Context, runID string, result RunExecutionResult, owner string, fence int64) error
 }
 
 // CreateRunInput 是创建一次顶层用户请求所需的冻结输入。
@@ -263,6 +291,20 @@ func (s *defaultRunService) RecoverAfterRestart(ctx context.Context) (repository
 	return stats, nil
 }
 
+// RecoverExpiredExecutions 周期收敛过期执行租约，不扫描等待用户回答的 Run。
+func (s *defaultRunService) RecoverExpiredExecutions(ctx context.Context) (repository.RunRecoveryStats, error) {
+	store, ok := s.store.(expiredRunRecoveryStore)
+	if !ok {
+		// 兼容未实现轻量恢复接口的测试替身。
+		return s.RecoverAfterRestart(ctx)
+	}
+	stats, err := store.RecoverExpiredRuns(ctx)
+	if err != nil {
+		return repository.RunRecoveryStats{}, normalizeRunError(err)
+	}
+	return stats, nil
+}
+
 // EnterWaitingInput 将 running Run 原子保存为可恢复等待状态。
 func (s *defaultRunService) EnterWaitingInput(ctx context.Context, runID string, snapshot model.RunExecutionSnapshot, question *model.RunMessage) (*model.Run, error) {
 	if err := snapshot.ValidateWaitingInput(); err != nil {
@@ -308,8 +350,57 @@ func (s *defaultRunService) SaveWaitingInput(ctx context.Context, runID string, 
 	return err
 }
 
+// ClaimExecution 原子领取跨实例执行权；生产仓储缺少租约能力时明确返回兼容错误。
+func (s *defaultRunService) ClaimExecution(ctx context.Context, runID, owner string, leaseTTL time.Duration) (*model.Run, bool, error) {
+	leaseStore, ok := s.store.(executionLeaseStore)
+	if !ok {
+		return nil, false, ErrExecutionLeaseUnsupported
+	}
+	return leaseStore.ClaimExecution(ctx, runID, owner, leaseTTL)
+}
+
+func (s *defaultRunService) RenewExecution(ctx context.Context, runID, owner string, fence int64, leaseTTL time.Duration) (bool, error) {
+	leaseStore, ok := s.store.(executionLeaseStore)
+	if !ok {
+		return false, ErrExecutionLeaseUnsupported
+	}
+	return leaseStore.RenewExecution(ctx, runID, owner, fence, leaseTTL)
+}
+
+func (s *defaultRunService) ReleaseExecution(ctx context.Context, runID, owner string, fence int64) (bool, error) {
+	leaseStore, ok := s.store.(executionLeaseStore)
+	if !ok {
+		return false, ErrExecutionLeaseUnsupported
+	}
+	return leaseStore.ReleaseExecution(ctx, runID, owner, fence)
+}
+
+func (s *defaultRunService) SaveWaitingInputWithLease(ctx context.Context, runID string, snapshot model.RunExecutionSnapshot, question *model.RunMessage, owner string, fence int64) error {
+	leaseStore, ok := s.store.(executionLeaseStore)
+	if !ok {
+		return ErrExecutionLeaseUnsupported
+	}
+	changed, err := leaseStore.EnterWaitingInputWithLease(ctx, runID, snapshot.SnapshotRevision-1, snapshot, question, owner, fence)
+	if err != nil {
+		return normalizeRunError(err)
+	}
+	if !changed {
+		return repository.ErrExecutionLeaseLost
+	}
+	return nil
+}
+
 // Finish 原子持久化终态、执行快照和可选的最终助手消息。
 func (s *defaultRunService) Finish(ctx context.Context, runID string, result RunExecutionResult) error {
+	return s.finish(ctx, runID, result, "", 0, false)
+}
+
+// FinishWithLease 仅允许当前 owner/fence 写入终态，防止旧实例迟到覆盖新执行器。
+func (s *defaultRunService) FinishWithLease(ctx context.Context, runID string, result RunExecutionResult, owner string, fence int64) error {
+	return s.finish(ctx, runID, result, owner, fence, true)
+}
+
+func (s *defaultRunService) finish(ctx context.Context, runID string, result RunExecutionResult, owner string, fence int64, requireLease bool) error {
 	run, err := s.Get(ctx, runID)
 	if err != nil {
 		return err
@@ -357,11 +448,26 @@ func (s *defaultRunService) Finish(ctx context.Context, runID string, result Run
 			return apperr.BadRequest("final message must be an assistant message for this run")
 		}
 	}
-	changed, err := s.store.FinishTerminal(ctx, runID, terminal, final)
+	var changed bool
+	if requireLease {
+		leaseStore, ok := s.store.(executionLeaseStore)
+		if !ok {
+			return ErrExecutionLeaseUnsupported
+		}
+		changed, err = leaseStore.FinishTerminalWithLease(ctx, runID, terminal, final, owner, fence)
+	} else {
+		changed, err = s.store.FinishTerminal(ctx, runID, terminal, final)
+	}
 	if err != nil {
+		if errors.Is(err, repository.ErrExecutionLeaseLost) {
+			return err
+		}
 		return normalizeRunError(err)
 	}
 	if !changed {
+		if requireLease {
+			return repository.ErrExecutionLeaseLost
+		}
 		return s.statusConflict(ctx, runID, "run terminal transition is stale")
 	}
 	return nil
@@ -511,7 +617,13 @@ func (s *defaultRunService) RequestCancel(ctx context.Context, id string) (*mode
 		return nil, normalizeRunError(err)
 	}
 	if changed {
-		// 条件更新已提交 cancelling；额外刷新失败不能阻止执行器通知本地句柄取消。
+		// 条件更新已提交 cancelling。此时再读一次数据库，拿到可能在迁移前
+		// 刚被其他实例领取的 owner/lease，避免当前实例把远端正在执行的 Run
+		// 过早收敛成 cancelled。刷新失败时仍返回本地已知状态，不能阻止取消
+		// 请求继续通知本地句柄。
+		if current, refreshErr := s.Get(ctx, id); refreshErr == nil && current != nil {
+			return current, nil
+		}
 		cancelling := *run
 		cancelling.Status = model.RunStatusCancelling
 		cancelling.ExecutionSnapshot = run.ExecutionSnapshot.Clone()

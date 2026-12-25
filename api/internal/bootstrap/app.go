@@ -818,6 +818,18 @@ func (a *App) initRunExecution(clients *externalClients) error {
 //
 // 注意：如果前置条件不满足，静默跳过，不返回错误
 func (a *App) initSchedulers(cfg *config.Config, opts Options, factories Factories) error {
+	// Run 执行租约过期后，由每个 API 实例安全地周期扫描并收敛孤儿状态。
+	// SQL 只更新无有效租约的 Run；新建 pending 另有宽限期，避免和创建后的领取竞争。
+	if recoverer, ok := a.RunService.(service.ExpiredRunRecoverer); ok &&
+		opts.EnablePostgres && a.Postgres != nil && a.Postgres.Pool != nil {
+		recoveryScheduler := service.NewRunRecoveryScheduler(recoverer, 10*time.Second)
+		a.startHook(func() error {
+			recoveryScheduler.Start()
+			return nil
+		})
+		a.stopHook(recoveryScheduler.Stop)
+	}
+
 	// 前置条件检查
 	if !opts.EnablePostgres || !opts.EnableStorage {
 		return nil

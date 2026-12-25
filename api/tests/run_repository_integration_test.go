@@ -79,6 +79,76 @@ func TestRunRepo_CreateWithInitialMessage_PersistsOneAggregate(t *testing.T) {
 	assert.Equal(t, initial.Attachments, messages[0].Attachments)
 }
 
+func TestRunRepo_ClaimExecutionUsesSingleOwnerAndFence(t *testing.T) {
+	ctx := context.Background()
+	repo := testRunRepository(t)
+	leaseRepo, ok := repo.(repository.ExecutionLeaseRepository)
+	require.True(t, ok, "run repository must expose execution lease operations")
+	sessionID := createSessionForTest(t)
+	t.Cleanup(func() { CleanupSession(t, sessionID) })
+	run := newRunForTest(sessionID, "claim-execution-"+uuid.NewString())
+	_, inserted, err := repo.CreateWithInitialMessage(ctx, run, initialRunMessage(run))
+	require.NoError(t, err)
+	require.True(t, inserted)
+
+	first, claimed, err := leaseRepo.ClaimExecution(ctx, run.ID, "instance-a", 30*time.Second)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	require.NotNil(t, first)
+	assert.Equal(t, model.RunStatusRunning, first.Status)
+	assert.Equal(t, "instance-a", first.ExecutionOwner)
+	assert.Positive(t, first.ExecutionFence)
+
+	second, claimed, err := leaseRepo.ClaimExecution(ctx, run.ID, "instance-b", 30*time.Second)
+	require.NoError(t, err)
+	assert.False(t, claimed)
+	assert.Nil(t, second)
+
+	_, err = testDB.Pool.Exec(ctx, `UPDATE runs SET execution_lease_until = CURRENT_TIMESTAMP(6) - INTERVAL '1 second' WHERE id = $1`, run.ID)
+	require.NoError(t, err)
+	third, claimed, err := leaseRepo.ClaimExecution(ctx, run.ID, "instance-b", 30*time.Second)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	require.NotNil(t, third)
+	assert.Equal(t, "instance-b", third.ExecutionOwner)
+	assert.Greater(t, third.ExecutionFence, first.ExecutionFence)
+}
+
+func TestRunRepo_RenewExecutionSignalsCrossInstanceCancellation(t *testing.T) {
+	ctx := context.Background()
+	repo := testRunRepository(t)
+	leaseRepo, ok := repo.(repository.ExecutionLeaseRepository)
+	require.True(t, ok)
+	sessionID := createSessionForTest(t)
+	t.Cleanup(func() { CleanupSession(t, sessionID) })
+	run := newRunForTest(sessionID, "renew-cancel-"+uuid.NewString())
+	_, inserted, err := repo.CreateWithInitialMessage(ctx, run, initialRunMessage(run))
+	require.NoError(t, err)
+	require.True(t, inserted)
+	claimedRun, claimed, err := leaseRepo.ClaimExecution(ctx, run.ID, "owner-a", 30*time.Second)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	leaseBeforeCancel := *claimedRun.ExecutionLeaseUntil
+
+	changed, err := repo.TransitionStatus(ctx, run.ID, []model.RunStatus{model.RunStatusRunning}, model.RunStatusCancelling)
+	require.NoError(t, err)
+	require.True(t, changed)
+
+	renewed, err := leaseRepo.RenewExecution(ctx, run.ID, "owner-a", claimedRun.ExecutionFence, 30*time.Second)
+	assert.False(t, renewed)
+	assert.ErrorIs(t, err, repository.ErrExecutionCancelRequested)
+	current, err := repo.GetByID(ctx, run.ID)
+	require.NoError(t, err)
+	require.NotNil(t, current.ExecutionLeaseUntil)
+	assert.True(t, current.ExecutionLeaseUntil.After(leaseBeforeCancel), "cancellation observation must also renew the lease")
+
+	changed, err = leaseRepo.FinishTerminalWithLease(ctx, run.ID, repository.TerminalTransition{
+		Status: model.RunStatusCancelled,
+	}, nil, "owner-a", claimedRun.ExecutionFence)
+	require.NoError(t, err)
+	assert.True(t, changed, "the current owner must retain write access while cancelling")
+}
+
 func TestRunRepo_ListMessagesByRunIDs_GroupsMessages(t *testing.T) {
 	ctx := context.Background()
 	repo := testRunRepository(t)
@@ -157,11 +227,23 @@ func TestRunRepoGetActiveBySessionID(t *testing.T) {
 func TestRunRepoRecoverStaleRunsAfterRestart(t *testing.T) {
 	ctx := context.Background()
 	repo := testRunRepository(t)
+	leaseRepo, ok := repo.(repository.ExecutionLeaseRepository)
+	require.True(t, ok)
 	sessionID := createSessionForTest(t)
 	t.Cleanup(func() { CleanupSession(t, sessionID) })
 
 	interruptedRun := newRunForTest(sessionID, "recover-interrupted-"+uuid.NewString())
 	_, inserted, err := repo.CreateWithInitialMessage(ctx, interruptedRun, initialRunMessage(interruptedRun))
+	require.NoError(t, err)
+	require.True(t, inserted)
+	_, err = testDB.Pool.Exec(ctx, `UPDATE runs SET created_at = CURRENT_TIMESTAMP(0) - INTERVAL '1 minute' WHERE id = $1`, interruptedRun.ID)
+	require.NoError(t, err)
+
+	// 新创建后尚未领取的 pending Run 必须有宽限期，避免定时扫描抢在 ClaimExecution 前收敛。
+	freshSessionID := createSessionForTest(t)
+	t.Cleanup(func() { CleanupSession(t, freshSessionID) })
+	freshPendingRun := newRunForTest(freshSessionID, "recover-fresh-pending-"+uuid.NewString())
+	_, inserted, err = repo.CreateWithInitialMessage(ctx, freshPendingRun, initialRunMessage(freshPendingRun))
 	require.NoError(t, err)
 	require.True(t, inserted)
 
@@ -174,6 +256,9 @@ func TestRunRepoRecoverStaleRunsAfterRestart(t *testing.T) {
 	require.NotNil(t, got)
 	assert.Equal(t, model.RunStatusInterrupted, got.Status)
 	assert.Equal(t, "process_restarted", got.ErrorCode)
+	freshPending, err := repo.GetByID(ctx, freshPendingRun.ID)
+	require.NoError(t, err)
+	assert.Equal(t, model.RunStatusPending, freshPending.Status)
 
 	cancellingRun := newRunForTest(sessionID, "recover-cancelled-"+uuid.NewString())
 	_, inserted, err = repo.CreateWithInitialMessage(ctx, cancellingRun, initialRunMessage(cancellingRun))
@@ -192,6 +277,72 @@ func TestRunRepoRecoverStaleRunsAfterRestart(t *testing.T) {
 	require.NotNil(t, got)
 	assert.Equal(t, model.RunStatusCancelled, got.Status)
 	assert.Equal(t, "process_restarted", got.ErrorCode)
+
+	// 其它实例持有有效租约的 running Run 不能被本实例启动恢复误中断。
+	leasedSessionID := createSessionForTest(t)
+	t.Cleanup(func() { CleanupSession(t, leasedSessionID) })
+	leasedRun := newRunForTest(leasedSessionID, "recover-leased-"+uuid.NewString())
+	_, inserted, err = repo.CreateWithInitialMessage(ctx, leasedRun, initialRunMessage(leasedRun))
+	require.NoError(t, err)
+	require.True(t, inserted)
+	_, claimed, err := leaseRepo.ClaimExecution(ctx, leasedRun.ID, "other-instance", 30*time.Second)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	stats, err = repo.RecoverStaleRuns(ctx)
+	require.NoError(t, err)
+	assert.Zero(t, stats.Interrupted)
+	got, err = repo.GetByID(ctx, leasedRun.ID)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, model.RunStatusRunning, got.Status)
+	assert.Equal(t, "other-instance", got.ExecutionOwner)
+}
+
+func TestRunRepo_RecoveryScanLeavesRecentlyResumedRunClaimable(t *testing.T) {
+	ctx := context.Background()
+	repo := testRunRepository(t)
+	leaseRepo, ok := repo.(repository.ExecutionLeaseRepository)
+	require.True(t, ok)
+	recoveryRepo, ok := repo.(repository.ExpiredRunRecoveryRepository)
+	require.True(t, ok)
+	run, question := createWaitingRunForRecovery(t, repo)
+	answer := &model.RunMessage{
+		ID: uuid.NewString(), SessionID: run.SessionID, RunID: run.ID,
+		IdempotencyKey: "resume-" + uuid.NewString(), ReplyToMessageID: question.ID,
+		Role: model.RoleUser, Content: "继续", CreatedAt: time.Now().UTC(),
+	}
+
+	resumed, err := repo.ResumeWaitingInput(ctx, run.ID, 1, answer)
+	require.NoError(t, err)
+	require.Equal(t, repository.ResumeWaitingInputResumed, resumed.Outcome)
+
+	// 回答事务提交后到执行领取之间，周期扫描不能抢先中断 Run。
+	stats, err := recoveryRepo.RecoverExpiredRuns(ctx)
+	require.NoError(t, err)
+	assert.Zero(t, stats.Interrupted)
+	current, err := repo.GetByID(ctx, run.ID)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	assert.Equal(t, model.RunStatusRunning, current.Status)
+
+	claimedRun, claimed, err := leaseRepo.ClaimExecution(ctx, run.ID, "resume-owner", 30*time.Second)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	assert.Equal(t, model.RunStatusRunning, claimedRun.Status)
+	assert.Equal(t, "resume-owner", claimedRun.ExecutionOwner)
+
+	// 同一状态超过领取宽限后，失去执行器且没有有效租约的 Run 应被收敛。
+	_, err = testDB.Pool.Exec(ctx, `UPDATE runs SET execution_owner = NULL, execution_lease_until = NULL,
+		updated_at = CURRENT_TIMESTAMP(0) - INTERVAL '1 minute' WHERE id = $1`, run.ID)
+	require.NoError(t, err)
+	stats, err = recoveryRepo.RecoverExpiredRuns(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, stats.Interrupted)
+	current, err = repo.GetByID(ctx, run.ID)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	assert.Equal(t, model.RunStatusInterrupted, current.Status)
+	assert.Equal(t, "execution_lease_expired", current.ErrorCode)
 }
 
 // createWaitingRunForRecovery 构建真实的可恢复等待状态，损坏场景只在落库后修改持久化事实。
@@ -292,6 +443,32 @@ func TestRunRepo_RecoverWaitingInput(t *testing.T) {
 	resumeResult, err := repo.ResumeWaitingInput(ctx, validRun.ID, 1, answer)
 	require.NoError(t, err)
 	require.Equal(t, repository.ResumeWaitingInputResumed, resumeResult.Outcome, "valid waiting run must still accept input after recovery")
+}
+
+func TestRunRepo_RecoverExpiredRunsDoesNotLockWaitingInput(t *testing.T) {
+	ctx := context.Background()
+	repo := testRunRepository(t)
+	expiredRepo, ok := repo.(repository.ExpiredRunRecoveryRepository)
+	require.True(t, ok)
+	run, _ := createWaitingRunForRecovery(t, repo)
+
+	tx, err := testDB.Pool.Begin(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	var lockedID string
+	err = tx.QueryRow(ctx, "SELECT id FROM runs WHERE id = $1 FOR UPDATE", run.ID).Scan(&lockedID)
+	require.NoError(t, err)
+
+	scanCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	stats, err := expiredRepo.RecoverExpiredRuns(scanCtx)
+	require.NoError(t, err, "periodic recovery should not wait for a waiting_input row lock")
+	assert.Equal(t, repository.RunRecoveryStats{}, stats)
+
+	current, err := repo.GetByID(ctx, run.ID)
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	assert.Equal(t, model.RunStatusWaitingInput, current.Status)
 }
 
 func TestRunRepo_CancelWaitingInputClearsWaitingMessage(t *testing.T) {

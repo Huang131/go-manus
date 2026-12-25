@@ -186,21 +186,24 @@ func (s RunExecutionSnapshot) ValidateWaitingInput() error {
 
 // Run 是一次用户执行请求的持久化领域事实。
 type Run struct {
-	ID                string                 `json:"id"`
-	SessionID         string                 `json:"session_id"`
-	Status            RunStatus              `json:"status"`
-	IdempotencyKey    string                 `json:"idempotency_key"`
-	SettingsSnapshot  settings.AgentSettings `json:"settings_snapshot"`
-	PromptHash        string                 `json:"prompt_hash"`
-	ExecutionSnapshot RunExecutionSnapshot   `json:"execution_snapshot"`
-	SnapshotRevision  int                    `json:"snapshot_revision"`
-	WaitingMessageID  string                 `json:"waiting_message_id,omitempty"`
-	ErrorCode         string                 `json:"error_code,omitempty"`
-	ErrorMessage      string                 `json:"error_message,omitempty"`
-	StartedAt         *time.Time             `json:"started_at,omitempty"`
-	FinishedAt        *time.Time             `json:"finished_at,omitempty"`
-	CreatedAt         time.Time              `json:"created_at"`
-	UpdatedAt         time.Time              `json:"updated_at"`
+	ID                  string                 `json:"id"`
+	SessionID           string                 `json:"session_id"`
+	Status              RunStatus              `json:"status"`
+	IdempotencyKey      string                 `json:"idempotency_key"`
+	SettingsSnapshot    settings.AgentSettings `json:"settings_snapshot"`
+	PromptHash          string                 `json:"prompt_hash"`
+	ExecutionSnapshot   RunExecutionSnapshot   `json:"execution_snapshot"`
+	SnapshotRevision    int                    `json:"snapshot_revision"`
+	WaitingMessageID    string                 `json:"waiting_message_id,omitempty"`
+	ErrorCode           string                 `json:"error_code,omitempty"`
+	ErrorMessage        string                 `json:"error_message,omitempty"`
+	StartedAt           *time.Time             `json:"started_at,omitempty"`
+	FinishedAt          *time.Time             `json:"finished_at,omitempty"`
+	ExecutionOwner      string                 `json:"-"`
+	ExecutionLeaseUntil *time.Time             `json:"-"`
+	ExecutionFence      int64                  `json:"-"`
+	CreatedAt           time.Time              `json:"created_at"`
+	UpdatedAt           time.Time              `json:"updated_at"`
 }
 
 // RunMessage 是后续 messages 持久化表的领域模型。

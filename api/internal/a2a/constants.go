@@ -49,4 +49,6 @@ const (
 	a2aPollInterval = time.Second
 	// a2aPollTimeout 单个任务轮询总时长上限。
 	a2aPollTimeout = 5 * time.Minute
+	// a2aCancelTimeout 限制本地取消后发送远端 tasks/cancel 的等待时间。
+	a2aCancelTimeout = 5 * time.Second
 )

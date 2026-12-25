@@ -7,6 +7,7 @@ import { runApi } from '@/lib/api/run'
 import { StreamEndError } from '@/lib/api/fetch'
 import { normalizeEvent } from '@/lib/session-events'
 import { historyToEvents } from '@/lib/history-events'
+import { recoverRunStream } from '@/lib/run-stream-recovery'
 import type { Run, SessionDetail, SSEEventData, SessionFile } from '@/lib/api/types'
 
 export type UseSessionDetailResult = {
@@ -46,6 +47,18 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
   const waitingMessageIdRef = useRef<string | null>(null)
   const lastEventIdRef = useRef<string | null>(null)
   const streamingDeltaIdsRef = useRef<Set<string>>(new Set())
+  // 切会话和取消订阅都会让旧异步返回失效，包括 A -> B -> A 的切换。
+  const sessionGenerationRef = useRef(0)
+  const streamGenerationRef = useRef(0)
+  // 网络错误可能发生在服务端已提交 Run 之后。保留本次请求的幂等键，
+  // 只有相同参数再次发送时才复用，避免重试创建第二个 Run。
+  const pendingSendRef = useRef<{
+    fingerprint: string
+    key: string
+  } | null>(null)
+  // 过期游标只恢复一次。SSE 收到 event_stream_expired 后会立即关闭，
+  // onError 的正常重连逻辑必须让位给这次快照恢复。
+  const expiredStreamRunRef = useRef<{ runId: string } | null>(null)
 
   const runToSessionStatus = useCallback((run: Run | null): SessionDetail['status'] => {
     if (!run) return 'completed'
@@ -55,7 +68,12 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
   }, [])
 
   const applyRun = useCallback((run: Run | null) => {
-    if (!run) return
+    if (!run) {
+      activeRunIdRef.current = null
+      waitingMessageIdRef.current = null
+      setStreaming(false)
+      return
+    }
     activeRunIdRef.current = run.status === 'succeeded' || run.status === 'failed' || run.status === 'cancelled' || run.status === 'interrupted'
       ? null
       : run.id
@@ -172,7 +190,12 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
   }, [])
 
   const startRunStream = useCallback((runId: string) => {
-    if (!sessionId || !runId) return
+    if (!sessionId || !runId || activeRunIdRef.current !== runId) return
+    const sessionGeneration = sessionGenerationRef.current
+    const streamGeneration = ++streamGenerationRef.current
+    const isCurrent = () => sessionGenerationRef.current === sessionGeneration
+      && streamGenerationRef.current === streamGeneration
+      && activeRunIdRef.current === runId
     if (runStreamCleanupRef.current) {
       runStreamCleanupRef.current()
       runStreamCleanupRef.current = null
@@ -181,40 +204,71 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
       runId,
       lastEventIdRef.current || undefined,
       (ev) => {
+        // 切换会话后，旧连接可能仍有一个已排队事件，不能写入新会话状态。
+        if (!isCurrent()) return
+        if (ev.type === 'event_stream_expired') {
+          // Redis 只保留短期事件。游标过期时查询 PostgreSQL Run 快照，
+          // 不伪造已经丢失的逐 token 历史；活跃执行再从头订阅后续事件。
+          if (expiredStreamRunRef.current?.runId === runId) return
+          const recovery = { runId }
+          expiredStreamRunRef.current = recovery
+          lastEventIdRef.current = null
+          streamingDeltaIdsRef.current.clear()
+          setStreamingText(null)
+          void recoverRunStream({
+            load: () => runApi.get(runId), isCurrent,
+            apply: (run) => { setError(null); applyRun(run) },
+            onActive: () => startRunStream(runId),
+            onError: (error) => setError(error instanceof Error ? error : new Error('Run 快照读取失败')),
+          }).finally(() => {
+            if (expiredStreamRunRef.current === recovery) {
+              expiredStreamRunRef.current = null
+            }
+          })
+          return
+        }
         if (routeStreamingDelta(ev)) return
         appendEvent(ev)
         if (ev.type === 'message_done') setStreamingText(null)
         if (ev.type === 'wait') {
-          void runApi.get(runId).then(applyRun).catch(() => undefined)
+          void recoverRunStream({ load: () => runApi.get(runId), isCurrent, apply: applyRun })
         }
         if (ev.type === 'done' || ev.type === 'error') {
           setStreaming(false)
           setStreamingText(null)
-          void runApi.get(runId).then(applyRun).catch(() => undefined)
+          void recoverRunStream({ load: () => runApi.get(runId), isCurrent, apply: applyRun })
         }
       },
       (err) => {
+        if (!isCurrent()) return
         if (err.name === 'AbortError') {
           return
         }
         if (err instanceof StreamEndError) {
+          // event_stream_expired 已经安排快照恢复，避免这里再按旧游标重连。
+          if (expiredStreamRunRef.current?.runId === runId) return
           runStreamCleanupRef.current = null
-          void runApi.get(runId).then((run) => {
-            applyRun(run)
-            if (run.status === 'pending' || run.status === 'running' || run.status === 'cancelling') {
-              runStreamTimerRef.current = setTimeout(() => startRunStream(runId), 500)
-            }
-          }).catch(() => undefined)
+          void recoverRunStream({
+            load: () => runApi.get(runId), isCurrent, apply: applyRun,
+            onActive: () => {
+              runStreamTimerRef.current = setTimeout(() => {
+                if (isCurrent()) startRunStream(runId)
+              }, 500)
+            },
+          })
           return
         }
         runStreamCleanupRef.current = null
         setError(err)
-        runStreamTimerRef.current = setTimeout(() => startRunStream(runId), 1000)
+        runStreamTimerRef.current = setTimeout(() => {
+          if (isCurrent()) startRunStream(runId)
+        }, 1000)
       }
     )
   }, [sessionId, appendEvent, applyRun, routeStreamingDelta])
 
   const stopRunStream = useCallback(() => {
+    streamGenerationRef.current += 1
     if (runStreamTimerRef.current) {
       clearTimeout(runStreamTimerRef.current)
       runStreamTimerRef.current = null
@@ -238,6 +292,7 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
 
   const refresh = useCallback(async () => {
     if (!sessionId) return
+    const generation = sessionGenerationRef.current
     setError(null)
     try {
       const [detail, fileListRaw, history] = await Promise.all([
@@ -245,6 +300,7 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
         sessionApi.getSessionFiles(sessionId),
         runApi.listBySession(sessionId),
       ])
+      if (sessionGenerationRef.current !== generation) return
       setFiles(normalizeFileList(fileListRaw))
       const historyEvents = historyToEvents(history, normalizeFileList(fileListRaw))
       setEvents(historyEvents)
@@ -252,16 +308,20 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
       applyRun(active?.run || null)
       setSession({ ...detail, status: runToSessionStatus(active?.run || null) })
     } catch (e) {
-      setError(e instanceof Error ? e : new Error('加载失败'))
+      if (sessionGenerationRef.current === generation) {
+        setError(e instanceof Error ? e : new Error('加载失败'))
+      }
     } finally {
-      setLoading(false)
+      if (sessionGenerationRef.current === generation) setLoading(false)
     }
   }, [sessionId, normalizeFileList, applyRun, runToSessionStatus])
 
   const refreshFiles = useCallback(async () => {
     if (!sessionId) return
+    const generation = sessionGenerationRef.current
     try {
       const fileListRaw = await sessionApi.getSessionFiles(sessionId)
+      if (sessionGenerationRef.current !== generation) return
       setFiles(normalizeFileList(fileListRaw))
     } catch (e) {
       console.error('刷新文件列表失败:', e)
@@ -269,8 +329,13 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
   }, [sessionId, normalizeFileList])
 
   useEffect(() => {
+    const generation = ++sessionGenerationRef.current
     // 切会话：清理上一会话的消息流与状态，避免事件串台、游标串用
     stopRunStream()
+    activeRunIdRef.current = null
+    waitingMessageIdRef.current = null
+    expiredStreamRunRef.current = null
+    pendingSendRef.current = null
     setEvents([])
     setLastSendError(null)
     setStreamingText(null)
@@ -287,9 +352,12 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
     }
     setLoading(true)
     refresh().then(() => {
-      if (activeRunIdRef.current) startRunStream(activeRunIdRef.current)
+      if (sessionGenerationRef.current === generation && activeRunIdRef.current) {
+        startRunStream(activeRunIdRef.current)
+      }
     })
     return () => {
+      sessionGenerationRef.current += 1
       stopRunStream()
     }
   }, [sessionId, refresh, startRunStream, stopRunStream])
@@ -304,6 +372,7 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
   const sendMessage = useCallback(
     async (message: string, attachmentIds: string[], modelId?: string) => {
       if (!sessionId) return
+      const generation = sessionGenerationRef.current
       stopRunStream()
       setStreaming(true)
       setLastSendError(null)
@@ -312,6 +381,17 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
       try {
         const waitingRunId = activeRunIdRef.current
         const waitingMessageId = waitingMessageIdRef.current
+        const fingerprint = JSON.stringify({
+          sessionId,
+          runId: waitingRunId,
+          replyToMessageId: waitingMessageId,
+          message,
+          attachmentIds,
+          modelId: modelId || '',
+        })
+        const pending = pendingSendRef.current
+        const key = pending?.fingerprint === fingerprint ? pending.key : crypto.randomUUID()
+        pendingSendRef.current = { fingerprint, key }
         // 新 Run 的 Redis Stream 与上一轮完全独立，不能携带旧游标续读。
         if (!waitingRunId || !waitingMessageId) {
           lastEventIdRef.current = null
@@ -319,13 +399,17 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
           setStreamingText(null)
         }
         const run = waitingRunId && waitingMessageId
-          ? await runApi.submitInput(waitingRunId, message, waitingMessageId, attachmentIds, modelId)
-          : await runApi.create(sessionId, message, attachmentIds, modelId)
+          ? await runApi.submitInput(waitingRunId, message, waitingMessageId, attachmentIds, modelId, key)
+          : await runApi.create(sessionId, message, attachmentIds, modelId, key)
+        if (sessionGenerationRef.current !== generation) return
+        pendingSendRef.current = null
         activeRunIdRef.current = run.id
         waitingMessageIdRef.current = run.waiting_message_id || null
         await refresh()
+        if (sessionGenerationRef.current !== generation) return
         startRunStream(run.id)
       } catch (e) {
+        if (sessionGenerationRef.current !== generation) return
         const sendErr = e instanceof Error ? e : new Error('Run 创建失败')
         setError(sendErr)
         setLastSendError(sendErr)
@@ -338,8 +422,11 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
   )
 
   const cancelRun = useCallback(async () => {
-    if (!activeRunIdRef.current) return
-    const run = await runApi.cancel(activeRunIdRef.current)
+    const runId = activeRunIdRef.current
+    if (!runId) return
+    const generation = sessionGenerationRef.current
+    const run = await runApi.cancel(runId)
+    if (sessionGenerationRef.current !== generation || activeRunIdRef.current !== runId) return
     applyRun(run)
   }, [applyRun])
 

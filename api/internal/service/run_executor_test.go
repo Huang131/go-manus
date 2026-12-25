@@ -26,6 +26,70 @@ type executorStoreStub struct {
 	finished   chan struct{}
 }
 
+type executorLeaseStoreStub struct {
+	executorStoreStub
+	mu            sync.Mutex
+	claimed       bool
+	claimOwner    string
+	claimFence    int64
+	renewed       chan struct{}
+	renewOnce     sync.Once
+	finishedOwner string
+	finishedFence int64
+}
+
+func (s *executorLeaseStoreStub) ClaimExecution(_ context.Context, runID, owner string, _ time.Duration) (*model.Run, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.claimed {
+		return nil, false, nil
+	}
+	s.claimed = true
+	s.claimOwner = owner
+	s.claimFence = 1
+	return &model.Run{ID: runID, SessionID: "session-1", Status: model.RunStatusRunning, ExecutionOwner: owner, ExecutionFence: s.claimFence, SettingsSnapshot: settings.AgentSettings{MaxIterations: 10, MaxRetries: 3, MaxSearchResults: 10}}, true, nil
+}
+
+func (s *executorLeaseStoreStub) RenewExecution(_ context.Context, runID, owner string, fence int64, _ time.Duration) (bool, error) {
+	s.mu.Lock()
+	valid := s.claimed && s.claimOwner == owner && s.claimFence == fence && runID == "run-1"
+	s.mu.Unlock()
+	if valid && s.renewed != nil {
+		s.renewOnce.Do(func() { close(s.renewed) })
+	}
+	return valid, nil
+}
+
+func (s *executorLeaseStoreStub) ReleaseExecution(_ context.Context, _ string, owner string, fence int64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.claimed && s.claimOwner == owner && s.claimFence == fence, nil
+}
+
+func (s *executorLeaseStoreStub) SaveWaitingInputWithLease(ctx context.Context, runID string, snapshot model.RunExecutionSnapshot, question *model.RunMessage, owner string, fence int64) error {
+	s.mu.Lock()
+	valid := s.claimed && s.claimOwner == owner && s.claimFence == fence
+	s.mu.Unlock()
+	if !valid {
+		return ErrExecutionLeaseLost
+	}
+	return s.executorStoreStub.SaveWaitingInput(ctx, runID, snapshot, question)
+}
+
+func (s *executorLeaseStoreStub) FinishWithLease(ctx context.Context, runID string, result RunExecutionResult, owner string, fence int64) error {
+	s.mu.Lock()
+	valid := s.claimed && s.claimOwner == owner && s.claimFence == fence
+	if valid {
+		s.finishedOwner = owner
+		s.finishedFence = fence
+	}
+	s.mu.Unlock()
+	if !valid {
+		return ErrExecutionLeaseLost
+	}
+	return s.executorStoreStub.Finish(ctx, runID, result)
+}
+
 func (s *executorStoreStub) Start(_ context.Context, _ string) (*model.Run, error) {
 	s.record("start")
 	return &model.Run{
@@ -142,6 +206,22 @@ func (s *cancelBarrierStore) RequestCancel(ctx context.Context, runID string) (*
 
 type strictStartCancellationStore struct {
 	executorStoreStub
+}
+
+type activeLeaseCancelStore struct {
+	executorStoreStub
+	reconciled bool
+}
+
+func (s *activeLeaseCancelStore) RequestCancel(ctx context.Context, runID string) (*model.Run, error) {
+	s.executorStoreStub.RequestCancel(ctx, runID)
+	leaseUntil := time.Now().UTC().Add(time.Minute)
+	return &model.Run{ID: runID, Status: model.RunStatusCancelling, ExecutionOwner: "other-instance", ExecutionLeaseUntil: &leaseUntil}, nil
+}
+
+func (s *activeLeaseCancelStore) ReconcileCancelling(ctx context.Context, runID string) (*model.Run, error) {
+	s.reconciled = true
+	return s.executorStoreStub.ReconcileCancelling(ctx, runID)
 }
 
 type blockingStartStore struct {
@@ -270,6 +350,81 @@ type executorEngineStub struct {
 	started       chan struct{}
 	waitForCancel bool
 	startedOnce   sync.Once
+}
+
+type leaseHeartbeatEngine struct {
+	renewed <-chan struct{}
+}
+
+func (e leaseHeartbeatEngine) Execute(ctx context.Context, _ RunExecutionInput) (RunExecutionResult, error) {
+	select {
+	case <-e.renewed:
+		return RunExecutionResult{Kind: RunExecutionSucceeded}, nil
+	case <-ctx.Done():
+		return RunExecutionResult{Kind: RunExecutionCancelled, Error: ctx.Err()}, nil
+	}
+}
+
+// waitingPersistenceBarrierStore 固定 waiting_input 已进入持久化、但尚未提交的窗口。
+// 这个窗口正是回答请求可能误复用旧执行句柄的竞态位置。
+type waitingPersistenceBarrierStore struct {
+	executorStoreStub
+	waitingStarted chan struct{}
+	releaseWaiting chan struct{}
+}
+
+func (s *waitingPersistenceBarrierStore) SaveWaitingInput(ctx context.Context, runID string, snapshot model.RunExecutionSnapshot, question *model.RunMessage) error {
+	close(s.waitingStarted)
+	select {
+	case <-s.releaseWaiting:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return s.executorStoreStub.SaveWaitingInput(ctx, runID, snapshot, question)
+}
+
+type waitingThenSuccessEngine struct {
+	mu            sync.Mutex
+	calls         int
+	firstStarted  chan struct{}
+	secondStarted chan struct{}
+}
+
+func (e *waitingThenSuccessEngine) Execute(context.Context, RunExecutionInput) (RunExecutionResult, error) {
+	e.mu.Lock()
+	e.calls++
+	call := e.calls
+	e.mu.Unlock()
+	switch call {
+	case 1:
+		close(e.firstStarted)
+		return RunExecutionResult{
+			Kind: RunExecutionWaitingInput,
+			Snapshot: model.RunExecutionSnapshot{
+				SnapshotRevision: 1,
+				PlanID:           "plan-1",
+				CurrentStepID:    "step-1",
+				Steps:            []model.RunStepSnapshot{{ID: "step-1", Status: model.RunStepStatusRunning}},
+				WaitingCheckpoint: &model.WaitingCheckpoint{
+					QuestionMessageID: "question-1",
+					StepID:            "step-1",
+					ResumeMode:        model.ResumeModeContinueStep,
+				},
+			},
+			Question: &model.RunMessage{ID: "question-1", RunID: "run-1", SessionID: "session-1", Role: model.RoleAssistant, Content: "confirm"},
+		}, nil
+	case 2:
+		close(e.secondStarted)
+		return RunExecutionResult{Kind: RunExecutionSucceeded}, nil
+	default:
+		return RunExecutionResult{Kind: RunExecutionFailed, Error: errors.New("unexpected engine invocation")}, nil
+	}
+}
+
+func (e *waitingThenSuccessEngine) callCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.calls
 }
 
 type cancellationRaceStore struct {
@@ -505,6 +660,29 @@ func TestRunExecutorSuccessReleasesToolsBeforePersistingTerminal(t *testing.T) {
 	}
 	if len(engine.seen.Messages) != 1 || engine.seen.Messages[0].ContentText != "hello" {
 		t.Fatalf("engine input messages = %+v", engine.seen.Messages)
+	}
+}
+
+func TestRunExecutorClaimsAndRenewsExecutionLease(t *testing.T) {
+	store := &executorLeaseStoreStub{renewed: make(chan struct{})}
+	toolSet := &executorToolSetStub{released: make(chan struct{})}
+	executor := NewRunExecutor(store, &executorToolProviderStub{set: toolSet}, leaseHeartbeatEngine{renewed: store.renewed})
+	executor.leaseTTL = 30 * time.Millisecond
+	executor.persistenceTimeout = time.Second
+
+	handle, err := executor.Start(context.Background(), "run-1", nil)
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	waitExecutorDone(t, handle)
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if !store.claimed || store.claimOwner == "" || store.claimFence != 1 {
+		t.Fatalf("lease claim = claimed:%v owner:%q fence:%d, want a claimed lease", store.claimed, store.claimOwner, store.claimFence)
+	}
+	if store.finishedOwner != store.claimOwner || store.finishedFence != store.claimFence {
+		t.Fatalf("fenced finish = owner:%q fence:%d, want owner:%q fence:%d", store.finishedOwner, store.finishedFence, store.claimOwner, store.claimFence)
 	}
 }
 
@@ -876,6 +1054,76 @@ func TestRunExecutorWaitingPersistsCheckpointAfterEngineExit(t *testing.T) {
 	}
 }
 
+func TestRunExecutorDoesNotReuseHandleDuringWaitingPersistence(t *testing.T) {
+	store := &waitingPersistenceBarrierStore{
+		waitingStarted: make(chan struct{}),
+		releaseWaiting: make(chan struct{}),
+	}
+	engine := &waitingThenSuccessEngine{
+		firstStarted:  make(chan struct{}),
+		secondStarted: make(chan struct{}),
+	}
+	toolSet := &executorToolSetStub{released: make(chan struct{})}
+	executor := NewRunExecutor(store, &executorToolProviderStub{set: toolSet}, engine)
+
+	first, err := executor.Start(context.Background(), "run-1", nil)
+	if err != nil {
+		t.Fatalf("first Start() error = %v", err)
+	}
+	select {
+	case <-store.waitingStarted:
+	case <-time.After(time.Second):
+		t.Fatal("first execution did not reach waiting persistence")
+	}
+
+	secondResult := make(chan struct {
+		handle *RunExecutionHandle
+		err    error
+	}, 1)
+	go func() {
+		handle, startErr := executor.Start(context.Background(), "run-1", nil)
+		secondResult <- struct {
+			handle *RunExecutionHandle
+			err    error
+		}{handle: handle, err: startErr}
+	}()
+	select {
+	case result := <-secondResult:
+		close(store.releaseWaiting)
+		t.Fatalf("second Start() returned before waiting persistence completed, handle=%p err=%v", result.handle, result.err)
+	case <-time.After(100 * time.Millisecond):
+		// 第二次启动必须等旧句柄完成清理，不能直接复用旧句柄。
+	}
+
+	close(store.releaseWaiting)
+	waitExecutorDone(t, first)
+
+	var second struct {
+		handle *RunExecutionHandle
+		err    error
+	}
+	select {
+	case second = <-secondResult:
+	case <-time.After(time.Second):
+		t.Fatal("second Start() did not retry after waiting handle exited")
+	}
+	if second.err != nil {
+		t.Fatalf("second Start() error = %v", second.err)
+	}
+	if second.handle == nil || second.handle == first {
+		t.Fatalf("second Start() handle = %p, want a new handle", second.handle)
+	}
+	select {
+	case <-engine.secondStarted:
+	case <-time.After(time.Second):
+		t.Fatal("second Engine execution did not start")
+	}
+	waitExecutorDone(t, second.handle)
+	if got := engine.callCount(); got != 2 {
+		t.Fatalf("Engine invocation count = %d, want 2", got)
+	}
+}
+
 func TestRunExecutorReconcilesWaitingPersistenceFailure(t *testing.T) {
 	store := &executorStoreStub{waitingErr: errors.New("database unavailable")}
 	question := &model.RunMessage{ID: "question-1", RunID: "run-1", SessionID: "session-1", Role: model.RoleAssistant, Content: "confirm?"}
@@ -932,6 +1180,22 @@ func TestRunExecutorCancelWithoutHandleReconcilesImmediately(t *testing.T) {
 	}
 	if got, want := store.events(), []string{"request_cancel", "reconcile"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("store events = %v, want %v", got, want)
+	}
+}
+
+func TestRunExecutorCancelWithoutHandleKeepsCancellingForActiveRemoteLease(t *testing.T) {
+	store := &activeLeaseCancelStore{}
+	executor := NewRunExecutor(store, &executorToolProviderStub{set: &executorToolSetStub{released: make(chan struct{})}}, &executorEngineStub{})
+
+	run, err := executor.Cancel(context.Background(), "run-1")
+	if err != nil {
+		t.Fatalf("Cancel() error = %v", err)
+	}
+	if run == nil || run.Status != model.RunStatusCancelling {
+		t.Fatalf("Cancel() run = %+v, want cancelling", run)
+	}
+	if store.reconciled {
+		t.Fatal("Cancel() reconciled cancelling while another instance held an active lease")
 	}
 }
 

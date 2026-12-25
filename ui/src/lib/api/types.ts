@@ -368,6 +368,7 @@ export type SSEEventType =
   | "message_delta"
   | "message_done"
   | "stream_error"
+  | "event_stream_expired"
   | "title"
   | "plan"
   | "step"
@@ -385,6 +386,7 @@ export type SSEEventData =
   | ({ type: "message_delta"; data: MessageDeltaEvent } & SSEEventMeta)
   | ({ type: "message_done"; data: MessageDoneEvent } & SSEEventMeta)
   | ({ type: "stream_error"; data: { message: string } } & SSEEventMeta)
+  | ({ type: "event_stream_expired"; data: { run_id?: string } } & SSEEventMeta)
   | ({ type: "title"; data: { title: string } } & SSEEventMeta)
   | ({ type: "plan"; data: PlanEvent | PlanEnvelopeEvent } & SSEEventMeta)
   | ({ type: "step"; data: StepEvent | StepEnvelopeEvent } & SSEEventMeta)

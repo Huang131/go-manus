@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -404,6 +405,43 @@ func TestA2AClientManagerPollRejectsNilTask(t *testing.T) {
 	manager := NewA2AClientManager()
 	if _, err := manager.pollUntilSettled(context.Background(), manager.client, "https://remote.example/rpc", nil); err == nil {
 		t.Fatal("pollUntilSettled() error = nil, want nil task error")
+	}
+}
+
+func TestA2AClientManagerPollCancelsRemoteTaskOnContextCancellation(t *testing.T) {
+	manager := NewA2AClientManager()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var methods []string
+	manager.client.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		var rpcReq A2AJSONRPCRequest
+		if err := sonic.ConfigDefault.NewDecoder(req.Body).Decode(&rpcReq); err != nil {
+			t.Fatalf("decode cancellation request: %v", err)
+		}
+		methods = append(methods, rpcReq.Method)
+		body, err := sonic.Marshal(map[string]interface{}{
+			"jsonrpc": a2aJSONRPCVersion,
+			"id":      rpcReq.ID,
+			"result": map[string]interface{}{
+				"kind":   a2aKindTask,
+				"id":     "task-1",
+				"status": map[string]string{"state": a2aTaskStateCanceled},
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal cancellation response: %v", err)
+		}
+		return jsonResponse(string(body)), nil
+	})
+
+	_, err := manager.pollUntilSettled(ctx, manager.client, "https://remote.example/rpc", &A2ATask{
+		ID: "task-1", Status: A2ATaskStatus{State: a2aTaskStateWorking},
+	})
+	if err == nil {
+		t.Fatal("pollUntilSettled() error = nil, want local cancellation error")
+	}
+	if !reflect.DeepEqual(methods, []string{a2aMethodTasksCancel}) {
+		t.Fatalf("remote methods = %v, want only %q", methods, a2aMethodTasksCancel)
 	}
 }
 

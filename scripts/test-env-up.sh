@@ -22,6 +22,19 @@ trap cleanup_on_error ERR
 echo "=== 启动独立测试基础设施 ==="
 docker compose -f "$COMPOSE_FILE" up -d --wait postgres redis minio
 
+# PostgreSQL 官方镜像首次初始化时会先启动临时服务，再重启正式服务。
+# 容器健康检查可能在临时服务期间通过，所以等正式 TCP 监听就绪后再应用迁移。
+docker compose -f "$COMPOSE_FILE" exec -T postgres sh -c '
+    for attempt in $(seq 1 30); do
+        if pg_isready -h 127.0.0.1 -U postgres -d manus_test; then
+            exit 0
+        fi
+        sleep 1
+    done
+    echo "PostgreSQL TCP listener did not become ready" >&2
+    exit 1
+'
+
 echo "=== 在 manus_test 上执行所有迁移 ==="
 for f in "$MANUS_ROOT"/api/migrations/*.sql; do
     echo "  执行 $(basename "$f") ..."
