@@ -560,3 +560,56 @@ func TestRoutedLLM_SingleCatalogModel(t *testing.T) {
 		t.Fatalf("content = %q, want single-model", resp.Message.ContentText)
 	}
 }
+
+func TestRoutedLLMCompactsEachCandidateFromOriginalMessages(t *testing.T) {
+	primary, backup := routedCatalogModel("primary"), routedCatalogModel("backup")
+	primary.MaxTokens = 200
+	policyLimit := 300
+	backup.Profile.RequestPolicy.DefaultMaxTokens = &policyLimit
+	backup.Profile.Capabilities.MaxContextTokens = 8192
+	req := &LLMRequest{Messages: []llmcore.Message{{Role: model.RoleUser, ContentText: "original"}}}
+	req.CompactMessages = func(window, output int) ([]llmcore.Message, error) {
+		return []llmcore.Message{{Role: model.RoleUser, ContentText: fmt.Sprintf("%s:%d:%d", req.Messages[0].ContentText, window, output)}}, nil
+	}
+	router := NewRoutedLLM(func(context.Context) ([]*LLMRuntimeConfig, error) {
+		return []*LLMRuntimeConfig{primary, backup}, nil
+	}, nil, func(cfg *LLMRuntimeConfig) LLM {
+		return &stubLLM{invoke: func(ctx context.Context, prepared *LLMRequest) (*llmcore.LLMResponse, error) {
+			if prepared == req || prepared.CompactMessages != nil {
+				t.Fatal("provider must receive its own prepared request")
+			}
+			if cfg == primary {
+				if got := prepared.Messages[0].ContentText; got != "original:4096:200" {
+					t.Fatalf("primary = %q", got)
+				}
+				return nil, llmcore.NewProviderError(llmcore.KindServer, "openai_compat", "primary", "unavailable")
+			}
+			return &llmcore.LLMResponse{Message: prepared.Messages[0]}, nil
+		}}
+	})
+	resp, err := router.Invoke(context.Background(), req)
+	if err != nil || resp.Message.ContentText != "original:8192:300" || req.Messages[0].ContentText != "original" {
+		t.Fatalf("fallback = %+v, err = %v, original = %+v", resp, err, req.Messages)
+	}
+}
+
+func TestDynamicLLMCompactionFailureStopsBeforeProvider(t *testing.T) {
+	cfg := routedCatalogModel("model")
+	client := NewDynamicLLMWithFactory(nil, cfg, func(*LLMRuntimeConfig) LLM {
+		t.Fatal("must not call provider for an oversized request")
+		return nil
+	})
+	exceeded := errors.New("exceeded")
+	req := &LLMRequest{CompactMessages: func(window, output int) ([]llmcore.Message, error) {
+		if window != 4096 || output != 1024 {
+			t.Fatalf("unexpected window = %d, output = %d", window, output)
+		}
+		return nil, exceeded
+	}}
+	if _, err := client.Invoke(context.Background(), req); !errors.Is(err, exceeded) {
+		t.Fatalf("Invoke() err = %v", err)
+	}
+	if _, err := client.Stream(context.Background(), req); !errors.Is(err, exceeded) {
+		t.Fatalf("Stream() err = %v", err)
+	}
+}

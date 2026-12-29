@@ -3,8 +3,9 @@ package agent
 import (
 	"context"
 	"fmt"
-	"github.com/bytedance/sonic"
 	"strings"
+
+	"github.com/bytedance/sonic"
 
 	toolspkg "github.com/Huang131/go-manus/api/internal/agent/tools"
 	"github.com/Huang131/go-manus/api/internal/llm"
@@ -46,18 +47,17 @@ func (a *PlannerAgent) CreatePlan(ctx context.Context, input *TaskInput) (*model
 
 	// 构建提示词
 	catalog := DefaultPromptCatalog()
-	prompt := catalog.MustText(PromptCreatePlan)
-	prompt = strings.Replace(prompt, "{message}", message.ContentText, 1)
-	prompt = strings.Replace(prompt, "{attachments}", attachments, 1)
-	prompt = strings.Replace(prompt, "{context}", contextSection, 1)
+	// 只扫描原模板，避免把用户输入和附件里的花括号当成占位符。
+	prompt := strings.NewReplacer(
+		"{message}", message.ContentText,
+		"{attachments}", attachments,
+		"{context}", contextSection,
+	).Replace(catalog.MustText(PromptCreatePlan))
 
 	// 添加系统提示词
 	systemPrompt := catalog.MustText(PromptSystem) + "\n" + catalog.MustText(PromptPlannerSystem)
 
-	messages, err := a.buildConversationMessages(systemPrompt, prompt, nil)
-	if err != nil {
-		return nil, "", fmt.Errorf("构建计划上下文失败: %w", err)
-	}
+	messages := a.buildConversationMessages(systemPrompt, prompt)
 
 	// 调用 LLM（与原项目对齐：planner 阶段强制 JSON 输出，抑制 CoT 泄露）
 	resp, _, err := a.invokeWithEmptyRetry(ctx, &llm.LLMRequest{
@@ -139,17 +139,16 @@ func (a *PlannerAgent) UpdatePlan(ctx context.Context, plan *model.Plan, complet
 
 	// 构建提示词
 	catalog := DefaultPromptCatalog()
-	prompt := catalog.MustText(PromptUpdatePlan)
-	prompt = strings.Replace(prompt, "{plan}", string(planJSON), 1)
-	prompt = strings.Replace(prompt, "{step}", string(stepJSON), 1)
+	// 只扫描原模板，避免把用户输入和附件里的花括号当成占位符。
+	prompt := strings.NewReplacer(
+		"{plan}", string(planJSON),
+		"{step}", string(stepJSON),
+	).Replace(catalog.MustText(PromptUpdatePlan))
 
 	// 添加系统提示词
 	systemPrompt := catalog.MustText(PromptSystem) + "\n" + catalog.MustText(PromptPlannerSystem)
 
-	messages, err := a.buildConversationMessages(systemPrompt, prompt, nil)
-	if err != nil {
-		return nil, fmt.Errorf("构建计划更新上下文失败: %w", err)
-	}
+	messages := a.buildConversationMessages(systemPrompt, prompt)
 
 	// 调用 LLM（planner 阶段强制 JSON 输出，与原项目对齐）
 	resp, _, err := a.invokeWithEmptyRetry(ctx, &llm.LLMRequest{

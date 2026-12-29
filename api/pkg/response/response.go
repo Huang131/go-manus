@@ -1,10 +1,12 @@
 package response
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
 	"github.com/Huang131/go-manus/api/internal/apperr"
+	"github.com/Huang131/go-manus/api/pkg/logger"
 	"github.com/gin-gonic/gin"
 )
 
@@ -58,6 +60,12 @@ func FromError(c *gin.Context, err error) {
 		return
 	}
 
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) || (c.Errors.Last() != nil && errors.As(c.Errors.Last().Err, &tooLarge)) {
+		c.JSON(http.StatusRequestEntityTooLarge, Response{Code: http.StatusRequestEntityTooLarge, Msg: "request body too large"})
+		return
+	}
+
 	// 会话不存在（写操作命中 0 行）：映射 404，避免落成 500
 	if errors.Is(err, apperr.ErrSessionNotFound) {
 		c.JSON(http.StatusNotFound, Response{
@@ -69,7 +77,15 @@ func FromError(c *gin.Context, err error) {
 	}
 
 	var ae *apperr.Error
-	if errors.As(err, &ae) {
+	// 只在服务端关联具体原因和请求 ID，客户端沿用原有业务响应。
+	if !errors.As(err, &ae) || ae.Status() >= http.StatusInternalServerError {
+		ctx := context.Background()
+		if c.Request != nil {
+			ctx = c.Request.Context()
+		}
+		logger.ErrorContext(ctx, "HTTP 请求处理失败", logger.String("route", c.FullPath()), logger.Err(err))
+	}
+	if ae != nil {
 		c.JSON(ae.Status(), Response{
 			Code: ae.Code(),
 			Msg:  ae.Msg,

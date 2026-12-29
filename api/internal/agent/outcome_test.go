@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	toolspkg "github.com/Huang131/go-manus/api/internal/agent/tools"
@@ -77,39 +78,56 @@ func TestBaseAgentInvokeReturnsWaitingInputOutcome(t *testing.T) {
 	}
 }
 
-func TestBaseAgentRecordsOnlyExecutedToolCallInFollowUpContext(t *testing.T) {
+func TestBaseAgentPairsEveryToolCallInOrder(t *testing.T) {
 	mock := &mockLLM{responses: []*llmcore.LLMResponse{
 		{Message: llmcore.Message{Role: model.RoleAssistant, ToolCalls: []llmcore.ToolCall{
-			{ID: "call-1", Type: "function", Function: llmcore.ToolCallFunction{Name: "context_pair_tool", Arguments: `{}`}},
-			{ID: "call-2", Type: "function", Function: llmcore.ToolCallFunction{Name: "not_executed", Arguments: `{}`}},
+			{ID: "call-1", Type: "function", Function: llmcore.ToolCallFunction{Name: "context_pair_tool", Arguments: "{}"}},
+			{ID: "call-2", Type: "function", Function: llmcore.ToolCallFunction{Name: "unknown", Arguments: "{}"}},
+			{ID: "call-3", Type: "function", Function: llmcore.ToolCallFunction{Name: "capture", Arguments: "{}"}},
 		}}},
 		{Message: llmcore.Message{Role: model.RoleAssistant, ContentText: "done"}},
 	}}
-	agent := NewBaseAgent("react", "session-1", defaultAgentSettings(), mock, []toolspkg.Tool{contextPairTool{}})
-
+	capture := &argumentCaptureTool{}
+	agent := NewBaseAgent("react", "session-1", defaultAgentSettings(), mock, []toolspkg.Tool{contextPairTool{}, capture})
 	if _, err := agent.Invoke(context.Background(), "system", "query"); err != nil {
-		t.Fatalf("Invoke() error = %v", err)
+		t.Fatal(err)
 	}
-	if len(mock.calls) != 2 {
-		t.Fatalf("LLM calls = %d, want 2", len(mock.calls))
+	if len(mock.calls) != 2 || !capture.called {
+		t.Fatalf("LLM calls = %d, last tool called = %v", len(mock.calls), capture.called)
 	}
+	messages := mock.calls[1].Messages
+	if len(messages) != 6 || len(messages[2].ToolCalls) != 3 {
+		t.Fatalf("follow-up messages = %+v", messages)
+	}
+	for i, call := range messages[2].ToolCalls {
+		result := messages[3+i]
+		if result.Role != model.RoleTool || result.ToolCallID != call.ID || result.Name != call.Function.Name {
+			t.Fatalf("call %d = %+v, result = %+v", i, call, result)
+		}
+	}
+	if !strings.Contains(messages[4].ContentText, "未知工具") {
+		t.Fatalf("second tool error = %q", messages[4].ContentText)
+	}
+}
 
-	var assistant *llmcore.Message
-	var toolResult *llmcore.Message
-	for i := range mock.calls[1].Messages {
-		message := &mock.calls[1].Messages[i]
-		if len(message.ToolCalls) > 0 {
-			assistant = message
-		}
-		if message.Role == model.RoleTool {
-			toolResult = message
-		}
+func TestBaseAgentStopsToolBatchAtWaitingInput(t *testing.T) {
+	mock := &mockLLM{responses: []*llmcore.LLMResponse{{Message: llmcore.Message{
+		Role: model.RoleAssistant,
+		ToolCalls: []llmcore.ToolCall{
+			{ID: "first", Function: llmcore.ToolCallFunction{Name: "context_pair_tool"}},
+			{ID: "ask", Function: llmcore.ToolCallFunction{Name: "waiting_tool_ask"}},
+			{ID: "skip", Function: llmcore.ToolCallFunction{Name: "capture"}},
+		},
+	}}}}
+	capture := &argumentCaptureTool{}
+	agent := NewBaseAgent("react", "s", defaultAgentSettings(), mock, []toolspkg.Tool{contextPairTool{}, waitingOutcomeTool{}, capture})
+	got, err := agent.Invoke(context.Background(), "system", "query")
+	if err != nil || got.Outcome.Kind != OutcomeWaitingInput || capture.called {
+		t.Fatalf("result = %+v, err = %v, later tool called = %v", got, err, capture.called)
 	}
-	if assistant == nil || len(assistant.ToolCalls) != 1 || assistant.ToolCalls[0].ID != "call-1" {
-		t.Fatalf("follow-up assistant call = %+v, want only executed call-1", assistant)
-	}
-	if toolResult == nil || toolResult.ToolCallID != "call-1" {
-		t.Fatalf("follow-up tool result = %+v, want result for call-1", toolResult)
+	messages := agent.memory.GetMessages()
+	if len(messages) != 4 || len(messages[1].ToolCalls) != 2 || messages[2].ToolCallID != "first" || messages[3].ToolCallID != "ask" {
+		t.Fatalf("waiting history contains an unpaired tool call: %+v", messages)
 	}
 }
 
@@ -271,6 +289,35 @@ func TestReActAgentExecuteStepReturnsTerminalOutcomes(t *testing.T) {
 			}
 			if tt.wantKind == OutcomeFatalFailure && outcome.Failure == nil {
 				t.Fatal("fatal outcome must retain diagnostic failure")
+			}
+		})
+	}
+}
+
+func TestBaseAgentChecksBatchIDsBeforeInvokingTools(t *testing.T) {
+	call := llmcore.ToolCall{ID: "a", Function: llmcore.ToolCallFunction{Name: "capture", Arguments: "{}"}}
+	for _, tc := range []struct {
+		name  string
+		calls []llmcore.ToolCall
+		ok    bool
+	}{
+		{"empty stream slot", []llmcore.ToolCall{{}, call}, true},
+		{"duplicate id", []llmcore.ToolCall{call, call}, false},
+		{"missing id", []llmcore.ToolCall{call, {Function: call.Function}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			capture := &argumentCaptureTool{}
+			mock := &mockLLM{responses: []*llmcore.LLMResponse{
+				{Message: llmcore.Message{ToolCalls: tc.calls}},
+				{Message: llmcore.Message{ContentText: "done"}},
+			}}
+			agent := NewBaseAgent("react", "session", defaultAgentSettings(), mock, []toolspkg.Tool{capture})
+			_, err := agent.Invoke(context.Background(), "system", "query")
+			if (err == nil) != tc.ok || capture.called != tc.ok {
+				t.Fatalf("err = %v, called = %v", err, capture.called)
+			}
+			if tc.ok && len(mock.calls[1].Messages[2].ToolCalls) != 1 {
+				t.Fatal("empty stream slot leaked into history")
 			}
 		})
 	}

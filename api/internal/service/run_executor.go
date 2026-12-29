@@ -20,6 +20,10 @@ import (
 const runPersistenceTimeout = 30 * time.Second
 const runExecutionLeaseTTL = 30 * time.Second
 
+// ErrRunPersistence 是写回失败时可安全展示给用户的通用原因，具体错误留在日志和句柄中。
+var ErrRunPersistence = errors.New("执行结果保存失败")
+var errExecutorShutdown = errors.New("服务关闭，执行已中断")
+
 var errExecutionLeaseNotAcquired = errors.New("run execution lease not acquired")
 
 // RunExecutionKind 是 Engine adapter 返回给 RunExecutor 的有限结果集合。
@@ -30,6 +34,7 @@ const (
 	RunExecutionWaitingInput RunExecutionKind = "waiting_input"
 	RunExecutionFailed       RunExecutionKind = "failed"
 	RunExecutionCancelled    RunExecutionKind = "cancelled"
+	RunExecutionInterrupted  RunExecutionKind = "interrupted"
 )
 
 // RunExecutionInput 是一次 Engine 调用的不可变输入快照。
@@ -163,6 +168,7 @@ type RunExecutor struct {
 
 	mu      sync.Mutex
 	control map[string]*runControl
+	closed  bool
 }
 
 type runControlPhase uint8
@@ -176,13 +182,13 @@ const (
 type runControl struct {
 	handle          *RunExecutionHandle
 	cancel          context.CancelFunc
+	interrupt       context.CancelCauseFunc
 	admission       sync.Mutex
 	cancelPersisted bool
 	owner           string
 	fence           int64
 	leaseMu         sync.Mutex
 	leaseLost       bool
-	leaseCtx        context.Context
 	stopLease       func()
 
 	phaseMu sync.Mutex
@@ -240,6 +246,9 @@ func (e *RunExecutor) SetAttachmentReader(reader toolspkg.AttachmentReader) {
 
 // Start 先登记控制句柄，再启动 Run；同一进程内同一 Run 不重复执行。
 func (e *RunExecutor) Start(ctx context.Context, runID string, messages []llmcore.Message, attachmentContexts ...[]attachment.FileContext) (*RunExecutionHandle, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if e.store == nil || e.provider == nil || e.engine == nil {
 		return nil, errors.New("run executor dependencies are incomplete")
 	}
@@ -249,6 +258,10 @@ func (e *RunExecutor) Start(ctx context.Context, runID string, messages []llmcor
 	var handle *RunExecutionHandle
 	for {
 		e.mu.Lock()
+		if e.closed {
+			e.mu.Unlock()
+			return nil, errors.New("run executor is closed")
+		}
 		if existing, exists := e.control[runID]; exists {
 			phase := existing.currentPhase()
 			handle := existing.handle
@@ -269,11 +282,11 @@ func (e *RunExecutor) Start(ctx context.Context, runID string, messages []llmcor
 			}
 		}
 
-		var runContext context.Context
-		runContext, cancel = context.WithCancel(ctx)
+		runContext, interrupt := context.WithCancelCause(ctx)
+		cancel = func() { interrupt(context.Canceled) }
 		ctx = runContext
 		handle = &RunExecutionHandle{done: make(chan struct{})}
-		control = &runControl{handle: handle, cancel: cancel, phase: runControlRunning}
+		control = &runControl{handle: handle, cancel: cancel, interrupt: interrupt, phase: runControlRunning}
 		e.control[runID] = control
 		e.mu.Unlock()
 		break
@@ -314,33 +327,39 @@ func (e *RunExecutor) Start(ctx context.Context, runID string, messages []llmcor
 		// 工具初始化可能启动 MCP、发现工具或连接远端服务，不能等到
 		// Engine goroutine 启动后才续租。否则初始化超过 TTL 时，另一实例
 		// 可能接管同一 Run。
-		control.leaseCtx, control.stopLease = e.startLeaseHeartbeat(ctx, run.ID, control)
-		ctx = control.leaseCtx
+		ctx, control.stopLease = e.startLeaseHeartbeat(ctx, run.ID, control)
+	}
+	// Claim 可能在关闭信号之后成功返回，此时仍需用刚取得的租约写回中断。
+	if errors.Is(context.Cause(ctx), errExecutorShutdown) {
+		e.completeExecution(ctx, run, interruptedResult(run.ExecutionSnapshot), nil, control)
+		return handle, nil
 	}
 	toolSet, err := e.provider.Acquire(run.SettingsSnapshot)
-	if err != nil {
-		// Run 已经进入 running，工具无法装配时必须立即收敛，不能遗留 active Run。
-		if control.isLeaseLost() {
-			e.removeControl(runID, control)
-			e.stopLease(control)
-			control.handle.setResult(ErrExecutionLeaseLost)
-			return nil, ErrExecutionLeaseLost
+	if errors.Is(context.Cause(ctx), errExecutorShutdown) {
+		if toolSet != nil {
+			toolSet.Release()
 		}
-		e.abortStart(ctx, runID, control)
-		control.handle.setResult(err)
-		return nil, fmt.Errorf("acquire run tools: %w", err)
+		e.completeExecution(ctx, run, interruptedResult(run.ExecutionSnapshot), nil, control)
+		return handle, nil
 	}
-	if toolSet == nil {
-		err := errors.New("acquire run tools returned nil tool set")
-		if control.isLeaseLost() {
-			e.removeControl(runID, control)
-			e.stopLease(control)
-			control.handle.setResult(ErrExecutionLeaseLost)
-			return nil, ErrExecutionLeaseLost
+	if err == nil && toolSet == nil {
+		err = errors.New("acquire run tools returned nil tool set")
+	}
+	if err != nil {
+		if toolSet != nil {
+			toolSet.Release()
 		}
-		e.abortStart(ctx, runID, control)
-		control.handle.setResult(err)
-		return nil, err
+		if leaseManaged {
+			// 不能先释放租约再请求取消，否则可能误伤接管任务的新实例。
+			defer cancel()
+			e.completeExecution(ctx, run, RunExecutionResult{
+				Kind: RunExecutionFailed, Snapshot: run.ExecutionSnapshot, Error: errors.New("执行工具初始化失败"),
+			}, nil, control)
+		} else {
+			e.abortStart(ctx, runID, control)
+			control.handle.setResult(err)
+		}
+		return nil, fmt.Errorf("acquire run tools: %w", err)
 	}
 	var contexts []attachment.FileContext
 	if len(attachmentContexts) > 0 {
@@ -349,6 +368,9 @@ func (e *RunExecutor) Start(ctx context.Context, runID string, messages []llmcor
 
 	// 句柄在工具装配期间已可被 Cancel 观察；持有 admission 完成最后检查和
 	// Engine 入场，防止取消已落库但 context 尚未取消时插入执行。
+	// 取消请求可能正在等数据库；等待 admission 时不能挡住其他任务或 Shutdown。
+	control.admission.Lock()
+	defer control.admission.Unlock()
 	e.mu.Lock()
 	current := e.control[runID]
 	if current != control {
@@ -360,16 +382,19 @@ func (e *RunExecutor) Start(ctx context.Context, runID string, messages []llmcor
 		control.handle.setResult(err)
 		return nil, err
 	}
-	control.admission.Lock()
-	defer control.admission.Unlock()
 	if ctx.Err() != nil {
 		cancelPersisted := control.cancelPersisted
 		e.mu.Unlock()
 		toolSet.Release()
-		if control.isLeaseLost() {
-			e.removeControl(runID, control)
-			e.stopLease(control)
-			control.handle.setResult(ErrExecutionLeaseLost)
+		if errors.Is(context.Cause(ctx), errExecutorShutdown) {
+			e.completeExecution(ctx, run, interruptedResult(run.ExecutionSnapshot), nil, control)
+			return handle, nil
+		}
+		if leaseManaged {
+			defer cancel()
+			e.completeExecution(ctx, run, RunExecutionResult{
+				Kind: RunExecutionCancelled, Snapshot: run.ExecutionSnapshot, Error: context.Canceled,
+			}, nil, control)
 			return handle, nil
 		}
 		e.reconcileCancelledStart(ctx, runID, control, !cancelPersisted)
@@ -401,10 +426,8 @@ func (e *RunExecutor) claimExecution(ctx context.Context, runID string, control 
 }
 
 func (e *RunExecutor) abortStart(ctx context.Context, runID string, control *runControl) {
-	e.removeControl(runID, control)
+	defer e.removeControl(runID, control)
 	control.cancel()
-	e.stopLease(control)
-	e.releaseExecution(ctx, runID, control)
 	reconcileCtx, reconcileCancel := e.newPersistenceContext(ctx)
 	defer reconcileCancel()
 	if err := e.requestStartCancellation(reconcileCtx, runID); err != nil {
@@ -436,10 +459,8 @@ func (e *RunExecutor) reconcileCancellation(ctx context.Context, runID string) (
 }
 
 func (e *RunExecutor) reconcileCancelledStart(ctx context.Context, runID string, control *runControl, requestCancel bool) {
-	e.removeControl(runID, control)
+	defer e.removeControl(runID, control)
 	control.cancel()
-	e.stopLease(control)
-	e.releaseExecution(ctx, runID, control)
 	reconcileCtx, reconcileCancel := e.newPersistenceContext(ctx)
 	defer reconcileCancel()
 	if requestCancel {
@@ -474,14 +495,6 @@ func (e *RunExecutor) releaseExecution(ctx context.Context, runID string, contro
 
 func (e *RunExecutor) execute(ctx context.Context, cancel context.CancelFunc, run *model.Run, messages []llmcore.Message, attachmentContexts []attachment.FileContext, toolSet RunToolSet, control *runControl) {
 	defer cancel()
-	if control.leaseCtx != nil {
-		ctx = control.leaseCtx
-		defer e.stopLease(control)
-	} else if control.owner != "" {
-		leaseCtx, stopLease := e.startLeaseHeartbeat(ctx, run.ID, control)
-		defer stopLease()
-		ctx = leaseCtx
-	}
 	tools := append([]toolspkg.Tool(nil), toolSet.Tools()...)
 	if e.attachmentReader != nil {
 		ids := make([]string, 0, len(attachmentContexts))
@@ -500,9 +513,23 @@ func (e *RunExecutor) execute(ctx context.Context, cancel context.CancelFunc, ru
 	})
 	// Engine 已经退出后才释放外部工具连接，避免 in-flight 调用使用已关闭资源。
 	toolSet.Release()
-	if control.isLeaseLost() {
+	e.completeExecution(ctx, run, result, err, control)
+}
+
+func interruptedResult(snapshot model.RunExecutionSnapshot) RunExecutionResult {
+	return RunExecutionResult{Kind: RunExecutionInterrupted, Error: errExecutorShutdown, Snapshot: snapshot}
+}
+
+// completeExecution 在通知句柄和释放控制权前完成全部数据库写入、事件投递和续租清理。
+func (e *RunExecutor) completeExecution(ctx context.Context, run *model.Run, result RunExecutionResult, err error, control *runControl) {
+	var persistErr error
+	defer func() {
+		e.stopLease(control)
 		e.removeControl(run.ID, control)
-		control.handle.setResult(ErrExecutionLeaseLost)
+		control.handle.setResult(persistErr)
+	}()
+	if control.isLeaseLost() {
+		persistErr = ErrExecutionLeaseLost
 		return
 	}
 	if err == nil && result.Kind == RunExecutionWaitingInput {
@@ -515,34 +542,35 @@ func (e *RunExecutor) execute(ctx context.Context, cancel context.CancelFunc, ru
 	// WithoutCancel 保留“取消后仍写终态”的语义，WithTimeout 防止存储异常时执行 goroutine 无限滞留。
 	persistenceCtx, persistenceCancel := e.newPersistenceContext(ctx)
 	defer persistenceCancel()
-	persistErr := e.persistResult(persistenceCtx, run, result, err, control)
-	if persistErr == nil && err == nil && result.Kind == RunExecutionWaitingInput {
-		control.setPhase(runControlWaitingPersisted)
+	persistErr = e.persistResult(persistenceCtx, run, result, err, control)
+	if errors.Is(persistErr, ErrExecutionCancelRequested) {
+		// 取消在 Engine 返回后抢先落库，仍由当前租约持有者带 fence 写回取消。
+		result = RunExecutionResult{Kind: RunExecutionCancelled, Snapshot: run.ExecutionSnapshot, Error: context.Canceled}
+		persistErr = e.finishExecution(persistenceCtx, run.ID, result, control)
 	}
-	if persistErr != nil && !errors.Is(persistErr, ErrExecutionLeaseLost) {
-		persistenceCancel()
-		reconcileCtx, reconcileCancel := e.newPersistenceContext(ctx)
-		e.reconcileAfterPersistenceFailure(reconcileCtx, run.ID)
-		reconcileCancel()
-		e.releaseExecution(ctx, run.ID, control)
-	}
-	if errors.Is(persistErr, ErrExecutionLeaseLost) {
-		e.removeControl(run.ID, control)
-		control.handle.setResult(persistErr)
+	if persistErr != nil {
+		if !errors.Is(persistErr, ErrExecutionLeaseLost) {
+			logger.Warn("执行结果写入失败", logger.String("run_id", run.ID), logger.Err(persistErr))
+			persistenceCancel()
+			e.reconcileAfterPersistenceFailure(ctx, run, control)
+		}
 		return
 	}
-	if persistErr == nil && e.publisher != nil && isTerminalExecution(result, err) {
-		if marker, ok := e.publisher.(completedRunEventMarker); ok {
-			if markErr := marker.MarkCompleted(persistenceCtx, run.ID); markErr != nil {
-				// 事件流只是实时旁路，TTL 失败不能回滚已提交的 Run 终态。
-				logger.Warn("完成事件流保留时间设置失败", logger.String("run_id", run.ID), logger.Err(markErr))
+	if err == nil && result.Kind == RunExecutionWaitingInput {
+		control.setPhase(runControlWaitingPersisted)
+		// 页面收到 wait 就能立即回答，必须在问题和检查点提交后才发布。
+		if e.publisher != nil {
+			if publishErr := e.publisher.Publish(persistenceCtx, run.ID, model.NewWaitEvent()); publishErr != nil {
+				logger.Warn("发布等待输入事件失败", logger.String("run_id", run.ID), logger.Err(publishErr))
 			}
 		}
+		return
 	}
-	// Engine 和 ToolSet 已退出，控制句柄不能因持久化失败滞留在进程内。
-	// 先删除再通知 Wait，保证后续 Cancel 立即走数据库 reconciliation。
-	e.removeControl(run.ID, control)
-	control.handle.setResult(persistErr)
+	if marker, ok := e.publisher.(completedRunEventMarker); ok && isTerminalExecution(result, err) {
+		if markErr := marker.MarkCompleted(persistenceCtx, run.ID); markErr != nil {
+			logger.Warn("完成事件流保留时间设置失败", logger.String("run_id", run.ID), logger.Err(markErr))
+		}
+	}
 }
 
 func (e *RunExecutor) stopLease(control *runControl) {
@@ -558,21 +586,31 @@ func (e *RunExecutor) startLeaseHeartbeat(ctx context.Context, runID string, con
 		return ctx, func() {}
 	}
 	leaseCtx, cancel := context.WithCancel(ctx)
-	stop := make(chan struct{})
-	var stopOnce sync.Once
+	// 用户取消后仍要续租到工具和终态写入完成；收尾时单独中止并等待在途续租。
+	heartbeatCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
+	done := make(chan struct{})
 	interval := e.leaseTTL / 3
 	if interval <= 0 {
 		interval = time.Second
 	}
+	// 首次续租已过去 TTL 的三分之一，单次请求至多再占三分之一。
+	renewTimeout := interval
+	if e.persistenceTimeout > 0 {
+		renewTimeout = min(renewTimeout, e.persistenceTimeout)
+	}
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ticker.C:
-				renewCtx, renewCancel := context.WithTimeout(context.WithoutCancel(ctx), e.persistenceTimeout)
+				renewCtx, renewCancel := context.WithTimeout(heartbeatCtx, renewTimeout)
 				ok, err := leaseStore.RenewExecution(renewCtx, runID, control.owner, control.fence, e.leaseTTL)
 				renewCancel()
+				if heartbeatCtx.Err() != nil {
+					return
+				}
 				if errors.Is(err, ErrExecutionCancelRequested) {
 					// 取消状态已经由另一实例持久化，当前 owner 停止 Engine，
 					// 同时继续续租，直到 Engine 和工具完成收尾，再用自己的 fence
@@ -585,16 +623,15 @@ func (e *RunExecutor) startLeaseHeartbeat(ctx context.Context, runID string, con
 					cancel()
 					return
 				}
-			case <-stop:
+			case <-heartbeatCtx.Done():
 				return
 			}
 		}
 	}()
 	return leaseCtx, func() {
-		stopOnce.Do(func() {
-			close(stop)
-			cancel()
-		})
+		stop()
+		cancel()
+		<-done
 	}
 }
 
@@ -606,18 +643,24 @@ func (e *RunExecutor) newPersistenceContext(parent context.Context) (context.Con
 	return context.WithTimeout(context.WithoutCancel(parent), timeout)
 }
 
-// reconcileAfterPersistenceFailure 避免结果写入失败后留下没有进程句柄的活跃 Run。
-// 先处理已经进入 cancelling 的竞争窗口；仍处于活跃状态时再请求取消并收敛。
-func (e *RunExecutor) reconcileAfterPersistenceFailure(ctx context.Context, runID string) {
-	if _, err := e.reconcileCancellation(ctx, runID); err == nil {
-		return
+// reconcileAfterPersistenceFailure 用独立超时写入最小失败结果，避免把数据库故障伪装成用户取消。
+func (e *RunExecutor) reconcileAfterPersistenceFailure(parent context.Context, run *model.Run, control *runControl) {
+	ctx, cancel := e.newPersistenceContext(parent)
+	defer cancel()
+	if control.owner == "" && errors.Is(context.Cause(parent), context.Canceled) {
+		// 无租约的兼容存储依靠状态条件更新，只收敛已落库的取消。
+		if _, err := e.reconcileCancellation(ctx, run.ID); err == nil {
+			return
+		}
 	}
-	if _, err := e.store.RequestCancel(ctx, runID); err != nil {
-		logger.Warn("执行结果持久化失败后无法请求取消 Run", logger.String("run_id", runID), logger.Err(err))
-		return
+	failed := RunExecutionResult{Kind: RunExecutionFailed, Error: ErrRunPersistence, Snapshot: run.ExecutionSnapshot}
+	err := e.finishExecution(ctx, run.ID, failed, control)
+	if errors.Is(err, ErrExecutionCancelRequested) {
+		err = e.finishExecution(ctx, run.ID, RunExecutionResult{Kind: RunExecutionCancelled, Snapshot: run.ExecutionSnapshot, Error: context.Canceled}, control)
 	}
-	if _, err := e.reconcileCancellation(ctx, runID); err != nil {
-		logger.Warn("执行结果持久化失败后无法收敛 Run", logger.String("run_id", runID), logger.Err(err))
+	if err != nil && !errors.Is(err, ErrExecutionLeaseLost) {
+		logger.Warn("执行失败状态写入失败", logger.String("run_id", run.ID), logger.Err(err))
+		e.releaseExecution(parent, run.ID, control)
 	}
 }
 
@@ -626,7 +669,7 @@ func isTerminalExecution(result RunExecutionResult, engineErr error) bool {
 		return true
 	}
 	switch result.Kind {
-	case RunExecutionSucceeded, RunExecutionFailed, RunExecutionCancelled:
+	case RunExecutionSucceeded, RunExecutionFailed, RunExecutionCancelled, RunExecutionInterrupted:
 		return true
 	default:
 		return false
@@ -641,8 +684,11 @@ func (e *RunExecutor) executeEngine(ctx context.Context, input RunExecutionInput
 		}
 	}()
 	result, err = e.engine.Execute(ctx, input)
+	if errors.Is(context.Cause(ctx), errExecutorShutdown) {
+		return interruptedResult(input.Snapshot), nil
+	}
 	if ctx.Err() != nil {
-		return RunExecutionResult{Kind: RunExecutionCancelled, Error: ctx.Err()}, nil
+		return RunExecutionResult{Kind: RunExecutionCancelled, Error: ctx.Err(), Snapshot: input.Snapshot}, nil
 	}
 	if err != nil {
 		return RunExecutionResult{Kind: RunExecutionFailed, Error: err}, nil
@@ -666,11 +712,7 @@ func (e *RunExecutor) persistResult(ctx context.Context, run *model.Run, result 
 			return fmt.Errorf("persist waiting input: %w", err)
 		}
 		return nil
-	case RunExecutionCancelled:
-		return e.finishExecution(ctx, run.ID, result, control)
-	case RunExecutionFailed:
-		return e.finishExecution(ctx, run.ID, result, control)
-	case RunExecutionSucceeded:
+	case RunExecutionCancelled, RunExecutionInterrupted, RunExecutionFailed, RunExecutionSucceeded:
 		return e.finishExecution(ctx, run.ID, result, control)
 	default:
 		result.Kind = RunExecutionFailed
@@ -701,7 +743,30 @@ func (e *RunExecutor) finishExecution(ctx context.Context, runID string, result 
 	return e.store.Finish(ctx, runID, result)
 }
 
-// Cancel 先持久化 cancelling，再通知句柄；句柄缺失或已退出时立即 reconciliation。
+// Shutdown 拒绝新执行并中断本机任务，等待持久化和工具清理；不伪造用户取消。
+func (e *RunExecutor) Shutdown(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	e.mu.Lock()
+	e.closed = true
+	controls := make([]*runControl, 0, len(e.control))
+	for _, control := range e.control {
+		controls = append(controls, control)
+		control.interrupt(errExecutorShutdown)
+	}
+	e.mu.Unlock()
+
+	var firstErr error
+	for _, control := range controls {
+		if err := control.handle.Wait(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// Cancel 先持久化 cancelling，再通知句柄；句柄缺失或已退出时立即收敛。
 func (e *RunExecutor) Cancel(ctx context.Context, runID string) (*model.Run, error) {
 	e.mu.Lock()
 	control := e.control[runID]

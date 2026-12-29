@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -106,39 +107,61 @@ func (a *BaseAgent) AddMemory(ctx context.Context, msg llmcore.Message) error {
 	return a.memory.Add(msg)
 }
 
-// buildConversationMessages 构建带记忆的完整 LLM 消息列表：system + 记忆原生消息 + 本次请求。
-// 记忆以原生消息形态参与对话，tool 消息保留 tool_call_id 配对。
-func (a *BaseAgent) buildConversationMessages(systemPrompt, query string, tools []llmcore.ToolSpec) ([]llmcore.Message, error) {
-	memoryMessages := a.memory.GetMessages()
-	return a.contextBuilder.Build(ContextRequest{
-		SystemPrompt: systemPrompt,
-		History:      memoryMessages,
-		CurrentQuery: query,
-		Tools:        tools,
-	})
+// buildConversationMessages 暂时保留完整历史。这里还不知道路由将使用哪个模型，提前裁剪会丢失可用上下文。
+func (a *BaseAgent) buildConversationMessages(systemPrompt, query string) []llmcore.Message {
+	history := a.memory.GetMessages()
+	messages := make([]llmcore.Message, 0, len(history)+2)
+	if systemPrompt != "" {
+		messages = append(messages, llmcore.Message{Role: model.RoleSystem, ContentText: systemPrompt})
+	}
+	messages = append(messages, history...)
+	return append(messages, llmcore.Message{Role: model.RoleUser, ContentText: query})
 }
 
-// prepareLLMRequest 在每次真正调用 provider 前裁剪消息副本。
-// 完整对话仍由调用方持有，保证记忆合并不会因 provider 上下文裁剪丢失事实。
+// prepareLLMRequest 让动态模型在选定后裁剪，固定客户端继续使用本地策略。
 func (a *BaseAgent) prepareLLMRequest(request *llm.LLMRequest) (*llm.LLMRequest, error) {
 	if request == nil {
 		return nil, fmt.Errorf("LLM request is nil")
 	}
 	prepared := *request
-	messages, err := a.contextBuilder.Compact(request.Messages, request.Tools)
-	if err != nil {
-		return nil, err
+	switch a.llm.(type) {
+	case *llm.RoutedLLM, *llm.DynamicLLM:
+		prepared.CompactMessages = func(window, output int) ([]llmcore.Message, error) {
+			policy := a.contextBuilder.policy
+			if window > 0 {
+				policy.MaxContextTokens = window
+			}
+			policy.OutputReserveTokens = output
+			return NewContextBuilder(policy).Compact(request.Messages, request.Tools)
+		}
+	default:
+		messages, err := a.contextBuilder.Compact(request.Messages, request.Tools)
+		if err != nil {
+			return nil, err
+		}
+		prepared.Messages = messages
 	}
-	prepared.Messages = messages
 	return &prepared, nil
 }
 
-// mergeMemory 把本轮对话产生的新消息合并进记忆。
-// msgs 必须只包含本轮新增的消息（不含 system 与历史记忆）。
+// 本地预算错误不会因重复提交而消失，重试可能让模型失去原始问题。
+func shouldStopLLMRetry(err error) bool {
+	return errors.Is(err, ErrContextLimitExceeded) || errors.Is(err, ErrInvalidContextPolicy) ||
+		llmcore.IsKind(err, llmcore.KindContextLimit) || llmcore.IsNonRecoverableLLMError(err)
+}
+
+const emptyLLMRetryPrompt = "AI 无响应内容，请继续。"
+
+// retryMessages 仅为当前请求追加重试提示，禁止写入原始对话的底层数组。
+func retryMessages(messages []llmcore.Message) []llmcore.Message {
+	return append(messages[:len(messages):len(messages)],
+		llmcore.Message{Role: model.RoleAssistant},
+		llmcore.Message{Role: model.RoleUser, ContentText: emptyLLMRetryPrompt},
+	)
+}
+
+// mergeMemory 仅合并本轮新增的用户消息、工具交互和模型回答。
 func (a *BaseAgent) mergeMemory(ctx context.Context, msgs []llmcore.Message) {
-	if len(msgs) == 0 {
-		return
-	}
 	if err := a.memory.MergeMessages(msgs); err != nil {
 		logger.ErrorContext(ctx, "记忆合并失败", logger.Err(err))
 	}
@@ -186,28 +209,22 @@ type InvokeResult struct {
 	Outcome StepOutcome
 }
 
-// invokeWithEmptyRetry 调用 LLM，当返回空 content 时自动注入"AI 无响应内容，请继续。"
+// invokeWithEmptyRetry 调用 LLM，当返回空 content 时自动注入重试提示
 // 并重试，对齐 mooc-manus 的 base.py retry-injection 逻辑。
 // 返回最终响应与实际调用次数（成功即停止，不超过 maxRetries 次）。
 //
 // 参数 maxRetries 表示最多尝试次数（含首次）。例如 maxRetries=3 表示最多重试 2 次。
-//
-// 阶段 1d 改造点：messages 类型从 []map 改 []llmcore.Message。
-// llmcore.Message 是值类型，深拷贝 = 元素拷贝即可（不再 map-by-map）。
 func (a *BaseAgent) invokeWithEmptyRetry(ctx context.Context, req *llm.LLMRequest, maxRetries int) (*llmcore.LLMResponse, int, error) {
 	if maxRetries < 1 {
 		maxRetries = 1
 	}
 
-	// 深拷贝 messages，避免污染调用方的 slice
-	messages := make([]llmcore.Message, len(req.Messages))
-	copy(messages, req.Messages)
-
-	current := *req
-	current.Messages = messages
-
 	var lastErr error
 	for attempt := 1; attempt <= maxRetries; attempt++ {
+		current := *req
+		if attempt > 1 {
+			current.Messages = retryMessages(req.Messages)
+		}
 		prepared, err := a.prepareLLMRequest(&current)
 		if err != nil {
 			return nil, attempt, err
@@ -217,15 +234,10 @@ func (a *BaseAgent) invokeWithEmptyRetry(ctx context.Context, req *llm.LLMReques
 			if ctx.Err() != nil {
 				return nil, attempt, ctx.Err()
 			}
-			if llmcore.IsNonRecoverableLLMError(err) {
+			if shouldStopLLMRetry(err) {
 				return nil, attempt, err
 			}
 			lastErr = err
-			// LLM 错误：注入空 assistant + 重试提示，然后继续
-			current.Messages = append(current.Messages,
-				llmcore.Message{Role: model.RoleAssistant, ContentText: ""},
-				llmcore.Message{Role: model.RoleUser, ContentText: "AI 无响应内容，请继续。"},
-			)
 			continue
 		}
 		if resp.Message.ContentText != "" {
@@ -236,10 +248,6 @@ func (a *BaseAgent) invokeWithEmptyRetry(ctx context.Context, req *llm.LLMReques
 			logger.String("session_id", a.sessionID),
 			logger.String("agent", a.name),
 			logger.Int("attempt", attempt))
-		current.Messages = append(current.Messages,
-			llmcore.Message{Role: model.RoleAssistant, ContentText: ""},
-			llmcore.Message{Role: model.RoleUser, ContentText: "AI 无响应内容，请继续。"},
-		)
 	}
 
 	if lastErr != nil {
@@ -374,19 +382,22 @@ func (a *BaseAgent) invoke(ctx context.Context, systemPrompt, query string, publ
 
 	// 1. 构建初始消息：system + 记忆 + 本次用户消息
 	tools := a.GetToolsForLLM()
-	messages, err := a.buildConversationMessages(systemPrompt, query, tools)
-	if err != nil {
-		return nil, err
-	}
+	messages := a.buildConversationMessages(systemPrompt, query)
 	// mergeFrom 指向本次用户消息，之后的所有消息都是本轮新增，需要合并进记忆
 	mergeFrom := len(messages) - 1
+	retrying := false
 
 	// 2. 循环调用 LLM 直到达到最大迭代次数或 LLM 不再调用工具
 	for iteration < a.settings.MaxIterations {
 		iteration++
-		// 3. 调用 LLM
+		// 3. 重试提示只随一次模型调用发送。
+		current := messages
+		if retrying {
+			current = retryMessages(messages)
+			retrying = false
+		}
 		llmReq, err := a.prepareLLMRequest(&llm.LLMRequest{
-			Messages: messages,
+			Messages: current,
 			Tools:    tools,
 		})
 		if err != nil {
@@ -397,7 +408,7 @@ func (a *BaseAgent) invoke(ctx context.Context, systemPrompt, query string, publ
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			if llmcore.IsNonRecoverableLLMError(err) {
+			if shouldStopLLMRetry(err) {
 				return nil, fmt.Errorf("LLM 调用不可恢复: %w", err)
 			}
 			// LLM 调用失败，尝试重试
@@ -406,14 +417,8 @@ func (a *BaseAgent) invoke(ctx context.Context, systemPrompt, query string, publ
 					logger.Int("retry", retry+1),
 					logger.Err(err))
 
-				// 添加空回复到历史
-				messages = append(messages,
-					llmcore.Message{Role: model.RoleAssistant, ContentText: ""},
-					llmcore.Message{Role: model.RoleUser, ContentText: "AI 无响应内容，请继续。"},
-				)
-
 				llmReq, err = a.prepareLLMRequest(&llm.LLMRequest{
-					Messages: messages,
+					Messages: retryMessages(messages),
 					Tools:    tools,
 				})
 				if err != nil {
@@ -426,86 +431,55 @@ func (a *BaseAgent) invoke(ctx context.Context, systemPrompt, query string, publ
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				if llmcore.IsNonRecoverableLLMError(err) {
+				if shouldStopLLMRetry(err) {
 					return nil, fmt.Errorf("LLM 调用不可恢复: %w", err)
 				}
 			}
 
 			if err != nil {
-				// 硬失败：本轮对话被重试注入污染，不合并进记忆
 				return nil, fmt.Errorf("LLM 调用失败，已达到最大重试次数(%d): %w", a.settings.MaxRetries, err)
 			}
 		}
 
 		// 4. 处理工具调用
 		if len(resp.Message.ToolCalls) > 0 {
-			// 限制只处理第一个工具调用（避免并发问题）
-			toolCalls := resp.Message.ToolCalls
-			if len(toolCalls) > 1 {
-				logger.WarnContext(ctx, "LLM 返回多个工具调用，只处理第一个",
-					logger.Int("total", len(toolCalls)))
-				toolCalls = toolCalls[:1]
+			// 工具可能对同一沙箱有副作用，按模型给出的顺序执行。
+			assistantIndex := len(messages)
+			assistant := resp.Message
+			assistant.ToolCalls, err = validatedToolCalls(assistant.ToolCalls)
+			if err != nil {
+				return nil, err
 			}
-
-			// 4a. 只记录实际执行的调用，确保 assistant 调用与 tool 结果完整配对。
-			// 当前执行模型顺序处理单个调用；若把未执行的调用写入历史，下一轮请求会
-			// 带着没有对应结果的 tool_call，违反 provider 消息协议。
-			assistantMsg := llmcore.Message{
-				Role:        model.RoleAssistant,
-				ContentText: resp.Message.ContentText,
-				ToolCalls:   toolCalls,
-				Reasoning:   resp.Message.Reasoning,
-			}
-			messages = append(messages, assistantMsg)
-
-			// 处理每个工具调用
-			for _, tc := range toolCalls {
+			assistant.Role = model.RoleAssistant
+			messages = append(messages, assistant)
+			for i, tc := range assistant.ToolCalls {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				result, err := a.handleToolCall(ctx, tc, messages)
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				if err != nil {
 					logger.ErrorContext(ctx, "工具调用失败",
 						logger.String("function", tc.Function.Name),
 						logger.String("tool_call_id", tc.ID),
 						logger.Err(err))
-					// 添加错误结果到历史，继续循环
-					messages = append(messages, llmcore.Message{
-						Role:        model.RoleTool,
-						Name:        tc.Function.Name,
-						ToolCallID:  tc.ID,
-						ContentText: fmt.Sprintf(`{"success": false, "message": "%s"}`, err.Error()),
-					})
-					continue
+					result = &ToolCallResult{Result: model.NewToolError(err.Error())}
 				}
-
-				// 检测是否需要等待用户输入
-				if result.Outcome.Kind == OutcomeWaitingInput {
-					// 将工具结果添加到历史
-					messages = append(messages, llmcore.Message{
-						Role:        model.RoleTool,
-						Name:        tc.Function.Name,
-						ToolCallID:  result.ToolCallID,
-						ContentText: result.Result.LLMJSON(),
-					})
-
-					// 合并本轮对话进记忆（assistant+tool_calls 与 tool 结果保持配对）
-					a.mergeMemory(ctx, messages[mergeFrom:])
-
-					// 返回等待用户输入的特殊结果
-					return &InvokeResult{
-						ToolCall: true,
-						Outcome:  result.Outcome,
-					}, nil
-				}
-
-				// 将工具结果添加到历史
 				messages = append(messages, llmcore.Message{
 					Role:        model.RoleTool,
 					Name:        tc.Function.Name,
-					ToolCallID:  result.ToolCallID,
+					ToolCallID:  tc.ID,
 					ContentText: result.Result.LLMJSON(),
 				})
+				if result.Outcome.Kind == OutcomeWaitingInput {
+					// 暂停后的调用没有结果，不能出现在下一轮发送给模型的历史中。
+					messages[assistantIndex].ToolCalls = assistant.ToolCalls[:i+1]
+					a.mergeMemory(ctx, messages[mergeFrom:])
+					return &InvokeResult{ToolCall: true, Outcome: result.Outcome}, nil
+				}
 			}
-
-			// 工具执行完成后，继续循环让 LLM 处理结果
 			continue
 		}
 
@@ -513,20 +487,14 @@ func (a *BaseAgent) invoke(ctx context.Context, systemPrompt, query string, publ
 		if resp.Message.ContentText == "" {
 			logger.WarnContext(ctx, "LLM 返回空内容，执行重试")
 
-			// 添加空回复到历史
-			messages = append(messages,
-				llmcore.Message{Role: model.RoleAssistant, ContentText: ""},
-				llmcore.Message{Role: model.RoleUser, ContentText: "AI 无响应内容，请继续。"},
-			)
+			retrying = true
 			continue
 		}
 
 		// 6. 有有效内容，添加到最后并返回
-		messages = append(messages, llmcore.Message{
-			Role:        model.RoleAssistant,
-			ContentText: resp.Message.ContentText,
-			Reasoning:   resp.Message.Reasoning,
-		})
+		answer := resp.Message
+		answer.Role = model.RoleAssistant
+		messages = append(messages, answer)
 
 		// 合并本轮完整对话进记忆并持久化
 		a.mergeMemory(ctx, messages[mergeFrom:])
@@ -547,6 +515,27 @@ func (a *BaseAgent) invoke(ctx context.Context, systemPrompt, query string, publ
 	}, fmt.Errorf("Agent 迭代超过最大次数: %d", a.settings.MaxIterations)
 }
 
+// validatedToolCalls 先校验整个批次，避免重复执行副作用后才发现结果无法配对。
+func validatedToolCalls(calls []llmcore.ToolCall) ([]llmcore.ToolCall, error) {
+	valid := make([]llmcore.ToolCall, 0, len(calls))
+	seen := make(map[string]bool, len(calls))
+	for _, call := range calls {
+		// 部分流式协议以内容块为索引，文本块和思考块会在工具列表中留下空位。
+		if call == (llmcore.ToolCall{}) {
+			continue
+		}
+		if strings.TrimSpace(call.ID) == "" || seen[call.ID] {
+			return nil, fmt.Errorf("模型返回缺失或重复的工具调用 ID: %q", call.ID)
+		}
+		seen[call.ID] = true
+		valid = append(valid, call)
+	}
+	if len(valid) == 0 {
+		return nil, fmt.Errorf("模型返回空的工具调用")
+	}
+	return valid, nil
+}
+
 // shouldPublishDeltas 对非结构化响应发布文本增量。
 // 工具参数始终只在完整流聚合后解析；即使请求携带工具定义，模型返回的自然语言内容仍可即时展示。
 func shouldPublishDeltas(req *llm.LLMRequest) bool {
@@ -562,19 +551,20 @@ func (a *BaseAgent) handleToolCall(ctx context.Context, toolCall llmcore.ToolCal
 	toolCallID := toolCall.ID
 
 	// 解析参数（Arguments 是 JSON 字符串）
-	var arguments map[string]interface{}
-	if toolCall.Function.Arguments != "" {
+	arguments := make(map[string]interface{})
+	if strings.TrimSpace(toolCall.Function.Arguments) != "" {
 		if repairParser, ok := a.jsonParser.(*jsonx.RepairJSONParser); ok {
 			// 带修复埋点的解析路径
 			repairs, err := repairParser.ParseWithRepairs(toolCall.Function.Arguments, &arguments)
-			if err != nil && repairs != nil && repairs.WasRepaired {
-				// 修复后仍失败，但有修复记录则埋点
-				logger.WarnContext(ctx, "json.parse.repaired.failed",
-					logger.String("session_id", a.sessionID),
-					logger.String("function", functionName),
-					logger.String("repair_types", formatRepairTypes(repairs.Repairs)))
-				arguments = make(map[string]interface{})
-			} else if err == nil && repairs != nil && repairs.WasRepaired {
+			if err != nil {
+				if repairs != nil && repairs.WasRepaired {
+					logger.WarnContext(ctx, "json.parse.repaired.failed",
+						logger.String("session_id", a.sessionID),
+						logger.String("function", functionName),
+						logger.String("repair_types", formatRepairTypes(repairs.Repairs)))
+				}
+				return nil, fmt.Errorf("工具 %s 参数解析失败: %w", functionName, err)
+			} else if repairs != nil && repairs.WasRepaired {
 				// 成功但经过了修复，记录 info 便于观测
 				logger.InfoContext(ctx, "json.parse.repaired",
 					logger.String("session_id", a.sessionID),
@@ -584,11 +574,14 @@ func (a *BaseAgent) handleToolCall(ctx context.Context, toolCall llmcore.ToolCal
 		} else {
 			// 非 RepairJSONParser，降级到普通解析
 			if err := a.jsonParser.Parse(toolCall.Function.Arguments, &arguments); err != nil {
-				if err := sonic.Unmarshal([]byte(toolCall.Function.Arguments), &arguments); err != nil {
-					arguments = make(map[string]interface{})
+				if fallbackErr := sonic.Unmarshal([]byte(toolCall.Function.Arguments), &arguments); fallbackErr != nil {
+					return nil, fmt.Errorf("工具 %s 参数解析失败: %w", functionName, err)
 				}
 			}
 		}
+	}
+	if arguments == nil {
+		return nil, fmt.Errorf("工具 %s 参数必须是 JSON 对象", functionName)
 	}
 
 	// 获取工具

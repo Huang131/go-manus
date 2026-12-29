@@ -47,6 +47,31 @@ type LLMRequest struct {
 	Tools          []llmcore.ToolSpec      `json:"tools,omitempty"`
 	ResponseFormat *llmcore.ResponseFormat `json:"response_format,omitempty"`
 	ToolChoice     string                  `json:"tool_choice,omitempty"`
+	// 选定实际模型后再裁剪，每个候选都从完整消息开始，避免小窗口影响备用模型。
+	CompactMessages func(contextTokens, outputTokens int) ([]llmcore.Message, error) `json:"-"`
+}
+
+// forModel 按适配器真正发送的 max_tokens 预留输出空间，原始请求保留给路由判断工具副作用。
+func (req *LLMRequest) forModel(cfg *LLMRuntimeConfig) (*LLMRequest, error) {
+	if req == nil || req.CompactMessages == nil {
+		return req, nil
+	}
+	caps := cfg.Profile.Capabilities
+	output := cfg.MaxTokens
+	if limit := cfg.Profile.RequestPolicy.DefaultMaxTokens; limit != nil {
+		output = *limit
+	}
+	if output == 0 && caps.MaxOutputTokens < caps.MaxContextTokens {
+		output = caps.MaxOutputTokens
+	}
+	messages, err := req.CompactMessages(caps.MaxContextTokens, output)
+	if err != nil {
+		return nil, fmt.Errorf("构建模型上下文失败: %w", err)
+	}
+	prepared := *req
+	prepared.CompactMessages = nil
+	prepared.Messages = messages
+	return &prepared, nil
 }
 
 // LLM LLM 接口
@@ -129,12 +154,22 @@ func (d *DynamicLLM) resolveConfig(ctx context.Context) *LLMRuntimeConfig {
 
 // Invoke 调用 LLM，调用前先加载最新配置。
 func (d *DynamicLLM) Invoke(ctx context.Context, req *LLMRequest) (*llmcore.LLMResponse, error) {
-	return d.factory(d.resolveConfig(ctx)).Invoke(ctx, req)
+	cfg := d.resolveConfig(ctx)
+	prepared, err := req.forModel(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return d.factory(cfg).Invoke(ctx, prepared)
 }
 
 // Stream 使用当前动态配置执行流式请求。
 func (d *DynamicLLM) Stream(ctx context.Context, req *LLMRequest) (<-chan llmcore.LLMDelta, error) {
-	client := d.factory(d.resolveConfig(ctx))
+	cfg := d.resolveConfig(ctx)
+	prepared, err := req.forModel(cfg)
+	if err != nil {
+		return nil, err
+	}
+	client := d.factory(cfg)
 	if client == nil {
 		return nil, fmt.Errorf("llm client factory returned nil")
 	}
@@ -142,7 +177,7 @@ func (d *DynamicLLM) Stream(ctx context.Context, req *LLMRequest) (<-chan llmcor
 	if !ok {
 		return nil, fmt.Errorf("llm client %q does not support streaming", client.ModelName())
 	}
-	return streaming.Stream(ctx, req)
+	return streaming.Stream(ctx, prepared)
 }
 
 // ModelName 返回模型名称（fallback）。

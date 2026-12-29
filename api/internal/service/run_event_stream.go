@@ -37,6 +37,11 @@ func ValidateRunEventCursor(cursor string) error {
 	return nil
 }
 
+// RunEventReplayReader 支持读取已保留的事件并在队尾立即返回。
+type RunEventReplayReader interface {
+	ReadAvailable(ctx context.Context, runID, startID string) ([]*model.Event, error)
+}
+
 type redisRunEventStream struct {
 	queue mq.StreamReader
 }
@@ -47,6 +52,14 @@ func NewRedisRunEventStream(queue mq.StreamReader) RunEventReader {
 }
 
 func (s *redisRunEventStream) Read(ctx context.Context, runID, startID string) ([]*model.Event, error) {
+	return s.read(ctx, runID, startID, false)
+}
+
+func (s *redisRunEventStream) ReadAvailable(ctx context.Context, runID, startID string) ([]*model.Event, error) {
+	return s.read(ctx, runID, startID, true)
+}
+
+func (s *redisRunEventStream) read(ctx context.Context, runID, startID string, availableOnly bool) ([]*model.Event, error) {
 	if s == nil || s.queue == nil {
 		return nil, fmt.Errorf("run event stream queue is nil")
 	}
@@ -72,6 +85,19 @@ func (s *redisRunEventStream) Read(ctx context.Context, runID, startID string) (
 				return nil, ErrRunEventStreamExpired
 			}
 		}
+	}
+	if availableOnly {
+		reader, ok := s.queue.(interface {
+			ReadAvailableBatch(context.Context, string, string, int) ([]mq.StreamMessage, error)
+		})
+		if !ok {
+			return nil, nil
+		}
+		messages, err := reader.ReadAvailableBatch(ctx, stream, startID, 100)
+		if err != nil {
+			return nil, err
+		}
+		return decodeRunEvents(messages)
 	}
 	if batch, ok := s.queue.(mq.BatchMessageQueue); ok {
 		messages, err := batch.GetBlockingBatch(ctx, stream, startID, 100, mq.DefaultBlockTimeout)

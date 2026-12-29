@@ -47,3 +47,26 @@ func TestSimpleMemory_Clear(t *testing.T) {
 		t.Error("Clear() should remove all messages")
 	}
 }
+
+func TestSimpleMemoryEvictsToolResultsTogetherWithCall(t *testing.T) {
+	mem := NewSimpleMemory()
+	old := []llmcore.Message{
+		{Role: model.RoleAssistant, ToolCalls: []llmcore.ToolCall{{ID: "a"}, {ID: "b"}}},
+		{Role: model.RoleTool, ToolCallID: "a"},
+		{Role: model.RoleTool, ToolCallID: "b"},
+	}
+	if err := mem.MergeMessages(old); err != nil {
+		t.Fatal(err)
+	}
+	recent := make([]llmcore.Message, maxMemoryMessages-2)
+	for i := range recent {
+		recent[i] = llmcore.Message{Role: model.RoleUser, ContentText: "recent"}
+	}
+	if err := mem.MergeMessages(recent); err != nil {
+		t.Fatal(err)
+	}
+	messages := mem.GetMessages()
+	if len(messages) != len(recent) || messages[0].ContentText != "recent" {
+		t.Fatalf("memory retained a partial tool group: len=%d, first=%+v", len(messages), messages)
+	}
+}

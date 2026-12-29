@@ -1,8 +1,14 @@
 package agent
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
+	"github.com/Huang131/go-manus/api/internal/llm"
 	"github.com/Huang131/go-manus/api/internal/llmcore"
 	"github.com/Huang131/go-manus/api/internal/model"
 )
@@ -180,5 +186,70 @@ func TestContextBuilderCompactKeepsUserBeforeItsToolPair(t *testing.T) {
 	}
 	if len(got[2].ToolCalls) != 1 || got[3].ToolCallID != "call-1" {
 		t.Fatalf("Compact() split tool pair: %+v", got)
+	}
+}
+
+func TestApproximateTokensCountsMixedLanguage(t *testing.T) {
+	if approximateTokens("abcd") != 1 || approximateTokens("中文内容") < 4 ||
+		approximateTokens("中文内容abcd") <= approximateTokens("中文内容") {
+		t.Fatal("expected Chinese characters to cost more than ASCII")
+	}
+}
+
+func TestCompactShrinksToolOutputWithoutChangingConversation(t *testing.T) {
+	builder := NewContextBuilder(ContextPolicy{MaxContextTokens: 600, OutputReserveTokens: 100})
+	longResult := model.NewToolResult(strings.Repeat("中文🌕", 1200)).LLMJSON()
+	shortResult := model.NewToolError("读取失败").LLMJSON()
+	messages := []llmcore.Message{
+		{Role: model.RoleSystem, ContentText: "system"},
+		{Role: model.RoleUser, ContentText: "query"},
+		{Role: model.RoleAssistant, ToolCalls: []llmcore.ToolCall{{ID: "a"}, {ID: "b"}}},
+		{Role: model.RoleTool, ToolCallID: "a", ContentText: longResult},
+		{Role: model.RoleTool, ToolCallID: "b", ContentText: shortResult},
+	}
+	got, err := builder.Compact(messages, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(messages) || got[3].ToolCallID != "a" || got[4].ContentText != shortResult || messages[3].ContentText != longResult {
+		t.Fatal("must retain original conversation, short result and tool call IDs")
+	}
+	var preview struct {
+		Success   bool
+		Truncated bool
+		Data      string
+	}
+	if err := json.Unmarshal([]byte(got[3].ContentText), &preview); err != nil || !preview.Success || !preview.Truncated ||
+		!strings.Contains(preview.Data, "中文") || strings.ContainsRune(preview.Data, utf8.RuneError) {
+		t.Fatalf("bad preview = %s, err = %v", got[3].ContentText, err)
+	}
+	if tokens, err := builder.estimateMessages(got); err != nil || tokens > 500 {
+		t.Fatalf("cost = %d, err = %v", tokens, err)
+	}
+}
+
+func TestRoutedContextUsesSelectedModelWindowAndReserve(t *testing.T) {
+	for _, tc := range []struct {
+		window  int
+		reserve int
+		size    int
+		reject  bool
+	}{
+		{window: 64000, reserve: 1024, size: 140000},
+		{window: 1024, reserve: 600, size: 2200, reject: true},
+	} {
+		calls := 0
+		underlying := &streamingAgentLLM{}
+		router := llm.NewRoutedLLM(func(context.Context) ([]*llm.LLMRuntimeConfig, error) {
+			calls++
+			return []*llm.LLMRuntimeConfig{{Profile: llmcore.ModelProfile{Capabilities: model.ModelCapabilities{
+				SupportsStreaming: true, MaxContextTokens: tc.window,
+			}}, MaxTokens: tc.reserve}}, nil
+		}, nil, func(*llm.LLMRuntimeConfig) llm.LLM { return underlying })
+		agent := NewBaseAgent("react", "s", defaultAgentSettings(), router, nil)
+		_, err := agent.Invoke(context.Background(), "system", strings.Repeat("a", tc.size))
+		if calls != 1 || (tc.reject && !errors.Is(err, ErrContextLimitExceeded)) || (!tc.reject && err != nil) {
+			t.Fatalf("window = %d, calls = %d, err = %v", tc.window, calls, err)
+		}
 	}
 }

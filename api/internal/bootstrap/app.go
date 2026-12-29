@@ -271,11 +271,13 @@ type App struct {
 	RunApplication service.RunApplicationService // Run 应用层编排入口
 
 	// ===== 私有成员 =====
-	repos     repositories      // 数据仓库层（不暴露给外部）
-	lifecycle *lifecycleManager // 生命周期管理器
-	closeOnce sync.Once         // 保证 Close() 只执行一次
-	startOnce sync.Once         // 保证 Start() 只执行一次
-	startErr  error             // 记录 Start() 的错误（避免闭包捕获问题）
+	repos        repositories      // 数据仓库层（不暴露给外部）
+	lifecycle    *lifecycleManager // 生命周期管理器
+	closeOnce    sync.Once         // 保证 Close() 只执行一次
+	streamCancel context.CancelFunc
+	closeErr     error
+	startOnce    sync.Once // 保证 Start() 只执行一次
+	startErr     error     // 记录 Start() 的错误（避免闭包捕获问题）
 }
 
 // ===== 生命周期钩子 =====
@@ -308,11 +310,29 @@ func (a *App) Close() {
 		return
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := a.closeResources(ctx); err != nil {
+		logger.Warn("关闭执行器失败", logger.Err(err))
+	}
+}
+
+// Close 和 Shutdown 共用一次清理，超时后不再用新的 30 秒重复等待。
+func (a *App) closeResources(ctx context.Context) error {
 	a.closeOnce.Do(func() {
+		if a.streamCancel != nil {
+			a.streamCancel()
+		}
+		if a.RunExecutor != nil {
+			if err := a.RunExecutor.Shutdown(ctx); err != nil {
+				a.closeErr = fmt.Errorf("shutdown run executor: %w", err)
+			}
+		}
 		if a.lifecycle != nil {
 			a.lifecycle.Stop()
 		}
 	})
+	return a.closeErr
 }
 
 // Start 启动应用注册的后台任务。
@@ -330,29 +350,29 @@ func (a *App) Start() error {
 	return a.startErr
 }
 
-// Shutdown 优雅关闭应用，先停止 HTTP 服务，再释放资源。
-//
-// 关闭顺序：
-//  1. Server.Shutdown(ctx) - 停止接受新请求，等待现有请求处理完成
-//  2. app.Close() - 释放所有依赖资源
-//
-// 返回的错误会通过 context.DeadlineExceeded 区分超时与真正的关闭失败，
-// 方便 main 据此选择不同的退出码或告警级别。
+// Shutdown 先结束 SSE 并排空 HTTP 请求，再等待 Run 收尾，最后释放依赖。
 func (a *App) Shutdown(ctx context.Context) error {
 	if a == nil {
 		return nil
 	}
-
-	var shutdownErr error
-	if a.Server != nil {
-		shutdownErr = a.Server.Shutdown(ctx)
-		if shutdownErr != nil && errors.Is(shutdownErr, context.DeadlineExceeded) {
-			// 超时场景：把上下文错误包一层，方便调用方 errors.Is 判定
-			shutdownErr = fmt.Errorf("graceful shutdown timed out: %w", shutdownErr)
-		}
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	a.Close()
-	return shutdownErr
+
+	// 仅中断 SSE 长连接，普通请求仍可完成创建 Run 等数据库操作。
+	if a.streamCancel != nil {
+		a.streamCancel()
+	}
+	// 再排空 HTTP 请求，之后关闭执行器。这样已进入应用层的创建请求
+	// 不会在 Run 落库后撞上“执行器已关闭”，留下没有 Engine 的 pending Run。
+	var serverErr error
+	if a.Server != nil {
+		serverErr = a.Server.Shutdown(ctx)
+	}
+	if errors.Is(serverErr, context.DeadlineExceeded) {
+		serverErr = fmt.Errorf("graceful shutdown timed out: %w", serverErr)
+	}
+	return errors.Join(serverErr, a.closeResources(ctx))
 }
 
 // ============================================================================
@@ -882,6 +902,8 @@ func (a *App) initRoutes(cfg *config.Config, opts Options) {
 
 	// 创建 Gin 引擎
 	engine := gin.New()
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	a.streamCancel = streamCancel
 
 	// 配置受信反向代理（安全加固）
 	// 默认只信任本机回环地址，防止 X-Forwarded-For 伪造
@@ -898,7 +920,7 @@ func (a *App) initRoutes(cfg *config.Config, opts Options) {
 	}
 
 	// 注册中间件
-	engine.Use(middleware.RequestID(), middleware.Logger(), middleware.Recovery(), middleware.CORS())
+	engine.Use(middleware.RequestID(), middleware.Logger(), middleware.Recovery(), middleware.CORS(cfg.Server.CORSAllowedOrigins...), middleware.RequestBodyLimit())
 
 	// 创建并注册路由处理器
 	// 将可选的沙箱客户端转换为 nil interface，避免 typed-nil 指针绕过
@@ -925,7 +947,8 @@ func (a *App) initRoutes(cfg *config.Config, opts Options) {
 	llmModelHandler := handler.NewLLMModelHandler(a.LLMModelSvc)
 
 	router.SetupRoutes(engine, &router.Handlers{
-		Session: sessionHandler, File: fileHandler, Status: statusHandler,
+		StreamContext: streamCtx,
+		Session:       sessionHandler, File: fileHandler, Status: statusHandler,
 		AppConfig: appConfigHandler, LLMModel: llmModelHandler, Run: runHandler,
 	})
 

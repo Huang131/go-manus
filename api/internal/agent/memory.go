@@ -4,6 +4,7 @@ import (
 	"sync"
 
 	"github.com/Huang131/go-manus/api/internal/llmcore"
+	"github.com/Huang131/go-manus/api/internal/model"
 )
 
 // Memory 记忆接口
@@ -17,6 +18,9 @@ type Memory interface {
 	// Clear 清空记忆
 	Clear()
 }
+
+// 只限制运行期缓存的长度，不改变已持久化的对话和检查点。
+const maxMemoryMessages = 256
 
 // SimpleMemory 简单记忆实现
 type SimpleMemory struct {
@@ -32,16 +36,20 @@ func NewSimpleMemory() *SimpleMemory {
 }
 
 func (m *SimpleMemory) Add(msg llmcore.Message) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.messages = append(m.messages, msg)
-	return nil
+	return m.MergeMessages([]llmcore.Message{msg})
 }
 
 func (m *SimpleMemory) MergeMessages(msgs []llmcore.Message) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.messages = append(m.messages, msgs...)
+	if start := len(m.messages) - maxMemoryMessages; start > 0 {
+		// 切点落在工具组中间时，去掉已失去对应 assistant 调用的结果。
+		for start < len(m.messages) && m.messages[start].Role == model.RoleTool {
+			start++
+		}
+		m.messages = append([]llmcore.Message(nil), m.messages[start:]...)
+	}
 	return nil
 }
 

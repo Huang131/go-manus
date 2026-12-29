@@ -81,6 +81,9 @@ type RunService interface {
 	FinishWithLease(ctx context.Context, runID string, result RunExecutionResult, owner string, fence int64) error
 }
 
+// MaxIdempotencyKeyLength 与数据库 VARCHAR(255) 保持一致，避免超长键进入事务后才失败。
+const MaxIdempotencyKeyLength = 255
+
 // CreateRunInput 是创建一次顶层用户请求所需的冻结输入。
 type CreateRunInput struct {
 	SessionID        string
@@ -167,6 +170,9 @@ func sameInitialInput(message *model.RunMessage, run *model.Run, input CreateRun
 func validateCreateInput(input CreateRunInput) error {
 	if strings.TrimSpace(input.SessionID) == "" || strings.TrimSpace(input.IdempotencyKey) == "" {
 		return apperr.BadRequest("session id and idempotency key are required")
+	}
+	if len([]rune(input.IdempotencyKey)) > MaxIdempotencyKeyLength {
+		return apperr.BadRequest("idempotency key is too long")
 	}
 	if strings.TrimSpace(input.PromptHash) == "" {
 		return apperr.BadRequest("prompt hash is required")
@@ -385,9 +391,21 @@ func (s *defaultRunService) SaveWaitingInputWithLease(ctx context.Context, runID
 		return normalizeRunError(err)
 	}
 	if !changed {
-		return repository.ErrExecutionLeaseLost
+		return s.leaseWriteConflict(ctx, runID, owner, fence)
 	}
 	return nil
+}
+
+// leaseWriteConflict 区分另一个实例已接管和用户先一步取消。最终写入仍需数据库校验租约。
+func (s *defaultRunService) leaseWriteConflict(ctx context.Context, runID, owner string, fence int64) error {
+	run, err := s.Get(ctx, runID)
+	if err != nil {
+		return err
+	}
+	if run.Status == model.RunStatusCancelling && run.ExecutionOwner == owner && run.ExecutionFence == fence {
+		return ErrExecutionCancelRequested
+	}
+	return ErrExecutionLeaseLost
 }
 
 // Finish 原子持久化终态、执行快照和可选的最终助手消息。
@@ -411,12 +429,23 @@ func (s *defaultRunService) finish(ctx context.Context, runID string, result Run
 		terminal = repository.TerminalTransition{Status: model.RunStatusSucceeded, Snapshot: result.Snapshot}
 	case RunExecutionFailed:
 		terminal = repository.TerminalTransition{Status: model.RunStatusFailed, Snapshot: result.Snapshot, ErrorCode: "execution_failed", ErrorMessage: errorMessage(result.Error)}
+		if errors.Is(result.Error, ErrRunPersistence) {
+			terminal.ErrorCode = "persistence_failed"
+		}
+	case RunExecutionInterrupted:
+		terminal = repository.TerminalTransition{Status: model.RunStatusInterrupted, Snapshot: result.Snapshot, ErrorCode: "executor_shutdown", ErrorMessage: errorMessage(result.Error)}
 	case RunExecutionCancelled:
 		terminal = repository.TerminalTransition{Status: model.RunStatusCancelled, Snapshot: result.Snapshot, ErrorCode: "cancelled", ErrorMessage: errorMessage(result.Error)}
 	default:
 		return apperr.BadRequest(fmt.Sprintf("unsupported terminal execution result %q", result.Kind))
 	}
 	if !run.Status.CanTransitionTo(terminal.Status) {
+		if requireLease {
+			if run.Status == model.RunStatusCancelling && run.ExecutionOwner == owner && run.ExecutionFence == fence {
+				return ErrExecutionCancelRequested
+			}
+			return ErrExecutionLeaseLost
+		}
 		return runStatusConflict(run, "run cannot finish")
 	}
 
@@ -465,8 +494,11 @@ func (s *defaultRunService) finish(ctx context.Context, runID string, result Run
 		return normalizeRunError(err)
 	}
 	if !changed {
+		if requireLease && result.Kind != RunExecutionCancelled {
+			return s.leaseWriteConflict(ctx, runID, owner, fence)
+		}
 		if requireLease {
-			return repository.ErrExecutionLeaseLost
+			return ErrExecutionLeaseLost
 		}
 		return s.statusConflict(ctx, runID, "run terminal transition is stale")
 	}
@@ -493,6 +525,9 @@ func errorMessage(err error) string {
 func (s *defaultRunService) SubmitInput(ctx context.Context, runID string, input SubmitInputRequest) (*RunResume, error) {
 	if strings.TrimSpace(input.IdempotencyKey) == "" || strings.TrimSpace(input.ReplyToMessageID) == "" {
 		return nil, apperr.BadRequest("idempotency key and reply message id are required")
+	}
+	if len([]rune(input.IdempotencyKey)) > MaxIdempotencyKeyLength {
+		return nil, apperr.BadRequest("idempotency key is too long")
 	}
 	if strings.TrimSpace(input.Content) == "" {
 		return nil, apperr.BadRequest("content is required")

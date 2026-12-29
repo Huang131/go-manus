@@ -241,6 +241,18 @@ func TestSessionService_DeleteSession_RepositoryError(t *testing.T) {
 	}
 }
 
+func TestSessionService_DeleteSession_ActiveRunReturnsConflict(t *testing.T) {
+	repo := NewMockSessionRepository()
+	repo.deleteErr = repository.ErrActiveRunExists
+	svc := NewSessionService(repo, nil, "")
+
+	err := svc.DeleteSession(context.Background(), "session-1")
+	var appErr *apperr.Error
+	if !errors.As(err, &appErr) || appErr.Kind != apperr.KindConflict {
+		t.Fatalf("DeleteSession() error = %v, want conflict", err)
+	}
+}
+
 func TestSessionService_ClearUnreadCount_NotFound(t *testing.T) {
 	repo := NewMockSessionRepository()
 	svc := NewSessionService(repo, nil, "")

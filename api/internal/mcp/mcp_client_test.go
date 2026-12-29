@@ -1,9 +1,14 @@
 package mcp
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"io"
+	"os"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/Huang131/go-manus/api/internal/model"
 	"github.com/stretchr/testify/assert"
@@ -49,6 +54,18 @@ func TestMCPClientManagerInitializeReturnsConnectionFailure(t *testing.T) {
 	assert.Empty(t, manager.clients, "failed initialization must not retain partial clients")
 }
 
+func TestMCPClientManagerInitializeRejectsDuplicateServerNames(t *testing.T) {
+	manager := NewMCPClientManager(&model.MCPConfig{Servers: []model.MCPServer{
+		{Name: "duplicate", Command: "/definitely/not/a/mcp-server"},
+		{Name: "duplicate", Command: "/definitely/not/a/mcp-server"},
+	}})
+
+	err := manager.Initialize(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `duplicate MCP server name "duplicate"`)
+	assert.Empty(t, manager.clients)
+}
+
 func TestMCPClientManagerListAllToolsReturnsDiscoveryFailure(t *testing.T) {
 	manager := NewMCPClientManager(nil)
 	manager.clients["broken"] = &stubMCPClient{listErr: errors.New("protocol error")}
@@ -57,13 +74,46 @@ func TestMCPClientManagerListAllToolsReturnsDiscoveryFailure(t *testing.T) {
 	require.Error(t, err, "ListAllTools should expose discovery failures")
 }
 
+func TestMCPClientManagerListAllToolsDoesNotHoldManagerLockDuringDiscovery(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	manager := NewMCPClientManager(nil)
+	manager.clients["slow"] = &stubMCPClient{listStarted: started, listRelease: release}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := manager.ListAllTools(context.Background())
+		done <- err
+	}()
+	<-started
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- manager.Close() }()
+	select {
+	case err := <-closeDone:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("Close blocked while ListTools was in progress")
+	}
+	close(release)
+	require.NoError(t, <-done)
+}
+
 type stubMCPClient struct {
-	listErr error
+	listErr     error
+	listStarted chan struct{}
+	listRelease chan struct{}
 }
 
 func (*stubMCPClient) Connect(context.Context) error { return nil }
 
-func (c *stubMCPClient) ListTools(context.Context) ([]MCPToolInfo, error) { return nil, c.listErr }
+func (c *stubMCPClient) ListTools(context.Context) ([]MCPToolInfo, error) {
+	if c.listStarted != nil {
+		close(c.listStarted)
+		<-c.listRelease
+	}
+	return nil, c.listErr
+}
 
 func (*stubMCPClient) CallTool(context.Context, string, map[string]interface{}) (*MCPToolResult, error) {
 	return nil, nil
@@ -228,12 +278,14 @@ func TestParseToolResult(t *testing.T) {
 		{
 			name: "valid content",
 			input: map[string]interface{}{
+				"isError": true,
 				"content": []interface{}{
 					map[string]interface{}{"type": "text", "text": "Hello World"},
 					map[string]interface{}{"type": "image", "text": "data:image/png;base64,..."},
 				},
 			},
 			want: &MCPToolResult{
+				IsError: true,
 				Content: []MCPContent{
 					{Type: "text", Text: "Hello World"},
 					{Type: "image", Text: "data:image/png;base64,..."},
@@ -343,4 +395,140 @@ func TestMCPResponse_Result(t *testing.T) {
 	result := resp.Result.(map[string]interface{})
 	tools := result["tools"].([]interface{})
 	assert.Empty(t, tools)
+}
+
+// pipeClient 使用真实系统管道，测试代码只保留模拟服务端的两端。
+func pipeClient(t *testing.T) (*StdioMCPClient, *os.File, *os.File) {
+	t.Helper()
+	requests, stdin, err := os.Pipe()
+	require.NoError(t, err)
+	responses, stdout, err := os.Pipe()
+	require.NoError(t, err)
+	client := NewStdioMCPClient("pipe", StdioMCPClientConfig{})
+	client.stdin, client.stdout, client.reader = stdin, responses, bufio.NewReader(responses)
+	t.Cleanup(func() {
+		_ = requests.Close()
+		_ = stdout.Close()
+		_ = client.Close()
+	})
+	require.NoError(t, requests.SetReadDeadline(time.Now().Add(3*time.Second)))
+	return client, requests, stdout
+}
+
+func awaitMCPCall(t *testing.T, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(2 * time.Second):
+		t.Fatal("MCP request did not finish")
+		return nil
+	}
+}
+
+func TestMCPPipeInterruption(t *testing.T) {
+	for _, mode := range []string{"cancel read", "cancel write", "close read", "close write"} {
+		t.Run(mode, func(t *testing.T) {
+			client, requests, _ := pipeClient(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			args := map[string]interface{}{}
+			if strings.HasSuffix(mode, "write") {
+				// 只消费一个字节，请求大于管道容量，发送方将阻塞在 Write。
+				args["text"] = strings.Repeat("x", 2<<20)
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := client.CallTool(ctx, "test", args)
+				done <- err
+			}()
+			_, err := io.ReadFull(requests, make([]byte, 1))
+			require.NoError(t, err)
+			if strings.HasPrefix(mode, "cancel") {
+				cancel()
+				require.ErrorIs(t, awaitMCPCall(t, done), context.Canceled)
+			} else {
+				closed := make(chan error, 2)
+				for range 2 {
+					go func() { closed <- client.Close() }()
+				}
+				require.NoError(t, awaitMCPCall(t, closed))
+				require.NoError(t, awaitMCPCall(t, closed))
+				require.Error(t, awaitMCPCall(t, done))
+			}
+			_, err = client.ListTools(context.Background())
+			require.ErrorIs(t, err, ErrClientClosed)
+		})
+	}
+}
+
+func TestMCPQueuedCancellationKeepsActiveRequest(t *testing.T) {
+	client, requests, responses := pipeClient(t)
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.ListTools(context.Background())
+		done <- err
+	}()
+	line, err := bufio.NewReader(requests).ReadString('\n')
+	require.NoError(t, err)
+	require.Contains(t, line, `"id":1`)
+	ctx, cancel := context.WithCancel(context.Background())
+	queued := make(chan error, 1)
+	go func() {
+		_, err := client.CallTool(ctx, "cancelled", nil)
+		queued <- err
+	}()
+	cancel()
+	require.ErrorIs(t, awaitMCPCall(t, queued), context.Canceled)
+	_, err = io.WriteString(responses, `{"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}
+{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}
+`)
+	require.NoError(t, err)
+	require.NoError(t, awaitMCPCall(t, done))
+	require.Equal(t, 2, client.nextID)
+	require.False(t, client.closed.Load())
+}
+
+func TestMCPPipeRejectsUnexpectedResponse(t *testing.T) {
+	for _, response := range []string{`{"jsonrpc":"2.0","id":2,"result":{}}`, `{"jsonrpc":"1.0","id":1,"result":{}}`} {
+		client, _, responses := pipeClient(t)
+		_, err := io.WriteString(responses, response+"\n")
+		require.NoError(t, err)
+		_, err = client.ListTools(context.Background())
+		require.ErrorIs(t, err, ErrInvalidResponse)
+	}
+}
+
+// 子进程收到初始化请求后不回包，确保 Close 能中断 Connect 并回收进程。
+func TestMCPConnectInterruptedByClose(t *testing.T) {
+	if ready := os.Getenv("GO_MANUS_MCP_TEST_READY"); ready != "" {
+		if _, err := bufio.NewReader(os.Stdin).ReadString('\n'); err != nil {
+			os.Exit(2)
+		}
+		if err := os.WriteFile(ready, nil, 0600); err != nil {
+			os.Exit(3)
+		}
+		time.Sleep(10 * time.Second)
+		os.Exit(4)
+	}
+	ready := t.TempDir() + "/ready"
+	client := NewStdioMCPClient("test", StdioMCPClientConfig{
+		Command: os.Args[0], Args: []string{"-test.run=^TestMCPConnectInterruptedByClose$"},
+		Env: map[string]string{"GO_MANUS_MCP_TEST_READY": ready},
+	})
+	t.Cleanup(func() { _ = client.Close() })
+	cmd := client.cmd
+	done := make(chan error, 1)
+	go func() { done <- client.Connect(context.Background()) }()
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(ready)
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond)
+	require.NoError(t, client.Close())
+	require.Error(t, awaitMCPCall(t, done))
+	require.NotNil(t, cmd.ProcessState)
+	require.Nil(t, client.stdin)
+	require.Nil(t, client.stdout)
+	require.Nil(t, client.reader)
+	require.ErrorIs(t, client.Connect(context.Background()), ErrClientClosed)
 }

@@ -7,7 +7,7 @@ import { runApi } from '@/lib/api/run'
 import { StreamEndError } from '@/lib/api/fetch'
 import { normalizeEvent } from '@/lib/session-events'
 import { historyToEvents } from '@/lib/history-events'
-import { recoverRunStream } from '@/lib/run-stream-recovery'
+import { appendUniqueEvent, isRunEndEvent, prepareRunSend, reconnectDelay, recoverRunStream, type PendingSend } from '@/lib/run-stream-recovery'
 import type { Run, SessionDetail, SSEEventData, SessionFile } from '@/lib/api/types'
 
 export type UseSessionDetailResult = {
@@ -43,6 +43,7 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
   const [streamingText, setStreamingText] = useState<{ messageId: string; text: string } | null>(null)
   const [streaming, setStreaming] = useState(false)
   const runStreamCleanupRef = useRef<(() => void) | null>(null)
+  const runReconnectAttemptRef = useRef(0)
   const activeRunIdRef = useRef<string | null>(null)
   const waitingMessageIdRef = useRef<string | null>(null)
   const lastEventIdRef = useRef<string | null>(null)
@@ -52,17 +53,11 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
   const streamGenerationRef = useRef(0)
   // 网络错误可能发生在服务端已提交 Run 之后。保留本次请求的幂等键，
   // 只有相同参数再次发送时才复用，避免重试创建第二个 Run。
-  const pendingSendRef = useRef<{
-    fingerprint: string
-    key: string
-  } | null>(null)
-  // 过期游标只恢复一次。SSE 收到 event_stream_expired 后会立即关闭，
-  // onError 的正常重连逻辑必须让位给这次快照恢复。
-  const expiredStreamRunRef = useRef<{ runId: string } | null>(null)
+  const pendingSendRef = useRef<PendingSend | null>(null)
 
   const runToSessionStatus = useCallback((run: Run | null): SessionDetail['status'] => {
     if (!run) return 'completed'
-    if (run.status === 'waiting_input') return 'waiting'
+    if (run.status === 'waiting_input') return run.waiting_message_id ? 'waiting' : 'running'
     if (run.status === 'pending' || run.status === 'running' || run.status === 'cancelling') return 'running'
     return 'completed'
   }, [])
@@ -91,78 +86,13 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
 
     if (evToAppend.streamId) lastEventIdRef.current = evToAppend.streamId
 
-    const payload = evToAppend.data as { event_id?: string } | undefined
-    const streamId = evToAppend.streamId
-    const eventId = payload?.event_id
-
-    setEvents((prev) => {
-      if (
-        prev.some((item) => {
-          const itemPayload = item.data as { event_id?: string } | undefined
-          return (
-            (streamId !== undefined && item.streamId === streamId) ||
-            (eventId !== undefined && itemPayload?.event_id === eventId)
-          )
-        })
-      ) {
-        return prev
-      }
-      return [...prev, evToAppend]
-    })
+    setEvents((prev) => appendUniqueEvent(prev, evToAppend))
 
     // 更新会话标题
     if (evToAppend.type === 'title' && evToAppend.data && typeof (evToAppend.data as { title?: string }).title === 'string') {
       setSession((prev) =>
         prev ? { ...prev, title: (evToAppend.data as { title: string }).title } : null
       )
-    }
-
-    // 监听事件更新会话状态
-    if (evToAppend.type === 'step') {
-      // 后端 FullStepEvent 同时携带外层 status 与嵌套 step.status：
-      // 两种形状都读取，避免其中一种形状下状态机不翻转
-      const stepData = evToAppend.data as {
-        status?: string
-        step?: { status?: string }
-      }
-      const effectiveStepStatus = stepData.status ?? stepData.step?.status
-      if (effectiveStepStatus === 'running') {
-        setSession((prev) => prev ? { ...prev, status: 'running' } : null)
-      }
-      if (effectiveStepStatus === 'waiting') {
-        setSession((prev) => prev ? { ...prev, status: 'waiting' } : null)
-        setStreaming(false)
-      }
-    }
-
-    // message_ask_user → 等待用户输入，切换为 waiting
-    // chat 流中 tool_calling 事件携带原始字段 function_name（未归一化）
-    if (evToAppend.type === 'tool_calling') {
-      const toolData = evToAppend.data as { function_name?: string }
-      if (toolData.function_name === 'message_ask_user') {
-        setSession((prev) => prev ? { ...prev, status: 'waiting' } : null)
-        setStreaming(false)
-      }
-    }
-
-    // wait 事件 → 等待用户输入
-    if (evToAppend.type === 'wait') {
-      setSession((prev) => prev ? { ...prev, status: 'waiting' } : null)
-      setStreaming(false)
-    }
-
-    // done 事件时更新为 completed
-    if (evToAppend.type === 'done') {
-      setSession((prev) => prev ? { ...prev, status: 'completed' } : null)
-    }
-
-    // error 事件时也可以认为任务结束
-    if (evToAppend.type === 'error') {
-      setSession((prev) => prev ? { ...prev, status: 'completed' } : null)
-    }
-    if (evToAppend.type === 'stream_error') {
-      const message = (evToAppend.data as { message?: string })?.message
-      if (message) setError(new Error(message))
     }
   }, [])
 
@@ -189,86 +119,9 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
     return true
   }, [])
 
-  const startRunStream = useCallback((runId: string) => {
-    if (!sessionId || !runId || activeRunIdRef.current !== runId) return
-    const sessionGeneration = sessionGenerationRef.current
-    const streamGeneration = ++streamGenerationRef.current
-    const isCurrent = () => sessionGenerationRef.current === sessionGeneration
-      && streamGenerationRef.current === streamGeneration
-      && activeRunIdRef.current === runId
-    if (runStreamCleanupRef.current) {
-      runStreamCleanupRef.current()
-      runStreamCleanupRef.current = null
-    }
-    runStreamCleanupRef.current = runApi.streamEvents(
-      runId,
-      lastEventIdRef.current || undefined,
-      (ev) => {
-        // 切换会话后，旧连接可能仍有一个已排队事件，不能写入新会话状态。
-        if (!isCurrent()) return
-        if (ev.type === 'event_stream_expired') {
-          // Redis 只保留短期事件。游标过期时查询 PostgreSQL Run 快照，
-          // 不伪造已经丢失的逐 token 历史；活跃执行再从头订阅后续事件。
-          if (expiredStreamRunRef.current?.runId === runId) return
-          const recovery = { runId }
-          expiredStreamRunRef.current = recovery
-          lastEventIdRef.current = null
-          streamingDeltaIdsRef.current.clear()
-          setStreamingText(null)
-          void recoverRunStream({
-            load: () => runApi.get(runId), isCurrent,
-            apply: (run) => { setError(null); applyRun(run) },
-            onActive: () => startRunStream(runId),
-            onError: (error) => setError(error instanceof Error ? error : new Error('Run 快照读取失败')),
-          }).finally(() => {
-            if (expiredStreamRunRef.current === recovery) {
-              expiredStreamRunRef.current = null
-            }
-          })
-          return
-        }
-        if (routeStreamingDelta(ev)) return
-        appendEvent(ev)
-        if (ev.type === 'message_done') setStreamingText(null)
-        if (ev.type === 'wait') {
-          void recoverRunStream({ load: () => runApi.get(runId), isCurrent, apply: applyRun })
-        }
-        if (ev.type === 'done' || ev.type === 'error') {
-          setStreaming(false)
-          setStreamingText(null)
-          void recoverRunStream({ load: () => runApi.get(runId), isCurrent, apply: applyRun })
-        }
-      },
-      (err) => {
-        if (!isCurrent()) return
-        if (err.name === 'AbortError') {
-          return
-        }
-        if (err instanceof StreamEndError) {
-          // event_stream_expired 已经安排快照恢复，避免这里再按旧游标重连。
-          if (expiredStreamRunRef.current?.runId === runId) return
-          runStreamCleanupRef.current = null
-          void recoverRunStream({
-            load: () => runApi.get(runId), isCurrent, apply: applyRun,
-            onActive: () => {
-              runStreamTimerRef.current = setTimeout(() => {
-                if (isCurrent()) startRunStream(runId)
-              }, 500)
-            },
-          })
-          return
-        }
-        runStreamCleanupRef.current = null
-        setError(err)
-        runStreamTimerRef.current = setTimeout(() => {
-          if (isCurrent()) startRunStream(runId)
-        }, 1000)
-      }
-    )
-  }, [sessionId, appendEvent, applyRun, routeStreamingDelta])
-
   const stopRunStream = useCallback(() => {
     streamGenerationRef.current += 1
+    runReconnectAttemptRef.current = 0
     if (runStreamTimerRef.current) {
       clearTimeout(runStreamTimerRef.current)
       runStreamTimerRef.current = null
@@ -290,9 +143,11 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
     return []
   }, [])
 
-  const refresh = useCallback(async () => {
-    if (!sessionId) return
+  const loadSession = useCallback(async (): Promise<Run | null> => {
+    if (!sessionId) return null
     const generation = sessionGenerationRef.current
+    const streamGeneration = streamGenerationRef.current
+    const isCurrent = () => sessionGenerationRef.current === generation && streamGenerationRef.current === streamGeneration
     setError(null)
     try {
       const [detail, fileListRaw, history] = await Promise.all([
@@ -300,21 +155,116 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
         sessionApi.getSessionFiles(sessionId),
         runApi.listBySession(sessionId),
       ])
-      if (sessionGenerationRef.current !== generation) return
-      setFiles(normalizeFileList(fileListRaw))
-      const historyEvents = historyToEvents(history, normalizeFileList(fileListRaw))
+      if (!isCurrent()) return null
+      const fileList = normalizeFileList(fileListRaw)
+      const historyEvents = historyToEvents(history, fileList)
+      // 响应丢失时，持久化历史中的同一幂等键也能确认本次发送已成功。
+      const pendingKey = pendingSendRef.current?.key
+      if (pendingKey && history.items.some(({ messages }) => messages.some((m) => m.idempotency_key === pendingKey))) {
+        pendingSendRef.current = null
+        setLastSendError(null)
+      }
+      setFiles(fileList)
       setEvents(historyEvents)
       const active = history.items.find((item) => item.run.status === 'pending' || item.run.status === 'running' || item.run.status === 'waiting_input' || item.run.status === 'cancelling')
+      if (!active || active.run.status === 'waiting_input') setStreamingText(null)
       applyRun(active?.run || null)
       setSession({ ...detail, status: runToSessionStatus(active?.run || null) })
+      return active?.run || null
     } catch (e) {
-      if (sessionGenerationRef.current === generation) {
+      if (isCurrent()) {
         setError(e instanceof Error ? e : new Error('加载失败'))
       }
+      throw e
     } finally {
       if (sessionGenerationRef.current === generation) setLoading(false)
     }
   }, [sessionId, normalizeFileList, applyRun, runToSessionStatus])
+
+  const startRunStream = useCallback(function connect(runId: string) {
+    if (!sessionId || !runId || activeRunIdRef.current !== runId) return
+    const sessionGeneration = sessionGenerationRef.current
+    const streamGeneration = ++streamGenerationRef.current
+    const isCurrent = () => sessionGenerationRef.current === sessionGeneration
+      && streamGenerationRef.current === streamGeneration
+      && activeRunIdRef.current === runId
+    runStreamCleanupRef.current?.()
+
+    // 恢复历史失败也消耗同一份重试次数，避免一直留在错误循环。
+    const schedule = (retry: () => void) => {
+      if (!isCurrent() || runStreamTimerRef.current) return
+      const delay = reconnectDelay(runReconnectAttemptRef.current)
+      if (delay === null) {
+        const error = new Error('Run 事件流多次重连失败，请刷新页面后重试')
+        setError(error)
+        toast.error(error.message)
+        setStreaming(false)
+        return
+      }
+      runReconnectAttemptRef.current++
+      runStreamTimerRef.current = setTimeout(() => {
+        runStreamTimerRef.current = null
+        if (isCurrent()) retry()
+      }, delay)
+    }
+
+    // 同一连接的终止事件和正常关闭只能触发一次恢复。
+    let recovering = false
+    const recover = (expired = false) => {
+      if (!isCurrent() || recovering) return
+      recovering = true
+      runStreamCleanupRef.current?.()
+      runStreamCleanupRef.current = null
+      const restore = () => recoverRunStream({
+        load: () => runApi.get(runId), isCurrent, expired, apply: applyRun,
+        refreshHistory: loadSession,
+        onActive: () => schedule(() => connect(runId)),
+        onError: (error) => {
+          setError(error instanceof Error ? error : new Error('Run 历史读取失败'))
+          schedule(restore)
+        },
+      })
+      void restore()
+    }
+    runStreamCleanupRef.current = runApi.streamEvents(
+      runId,
+      lastEventIdRef.current || undefined,
+      (ev) => {
+        if (!isCurrent() || recovering) return
+        if (ev.type === 'event_stream_expired') {
+          lastEventIdRef.current = null
+          streamingDeltaIdsRef.current.clear()
+          setStreamingText(null)
+          recover(true)
+          return
+        }
+        if (ev.type === 'stream_error') {
+          setError(new Error(ev.data.message || 'Run 事件流暂时不可用'))
+          recover()
+          return
+        }
+        // 只有业务事件表示订阅恢复，控制事件不能清零连续失败次数。
+        if (runReconnectAttemptRef.current > 0) {
+          runReconnectAttemptRef.current = 0
+          setError(null)
+        }
+        if (routeStreamingDelta(ev)) return
+        appendEvent(ev)
+        if (ev.type === 'message_done') setStreamingText(null)
+        if (isRunEndEvent(ev.type)) recover()
+      },
+      (err) => {
+        if (!isCurrent() || recovering || err.name === 'AbortError') return
+        if (!(err instanceof StreamEndError)) setError(err)
+        recover()
+      }
+    )
+  }, [sessionId, appendEvent, applyRun, loadSession, routeStreamingDelta])
+
+  // 页面手动刷新在这里展示错误，发送和断流恢复则需要收到失败信号。
+  const refresh = useCallback(async () => {
+    try { await loadSession() } catch { /* loadSession 已记录页面错误。 */ }
+  }, [loadSession])
 
   const refreshFiles = useCallback(async () => {
     if (!sessionId) return
@@ -334,7 +284,6 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
     stopRunStream()
     activeRunIdRef.current = null
     waitingMessageIdRef.current = null
-    expiredStreamRunRef.current = null
     pendingSendRef.current = null
     setEvents([])
     setLastSendError(null)
@@ -377,48 +326,50 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
       setStreaming(true)
       setLastSendError(null)
 
+      const previousStatus = session?.status || 'completed'
+      const previousRunId = activeRunIdRef.current
+      const previousWaitingMessageId = waitingMessageIdRef.current
       setSession((prev) => prev ? { ...prev, status: 'running' } : null)
+      let acceptedRun: Run
       try {
-        const waitingRunId = activeRunIdRef.current
-        const waitingMessageId = waitingMessageIdRef.current
-        const fingerprint = JSON.stringify({
-          sessionId,
-          runId: waitingRunId,
-          replyToMessageId: waitingMessageId,
-          message,
-          attachmentIds,
-          modelId: modelId || '',
-        })
-        const pending = pendingSendRef.current
-        const key = pending?.fingerprint === fingerprint ? pending.key : crypto.randomUUID()
-        pendingSendRef.current = { fingerprint, key }
-        // 新 Run 的 Redis Stream 与上一轮完全独立，不能携带旧游标续读。
-        if (!waitingRunId || !waitingMessageId) {
+        const fingerprint = JSON.stringify({ sessionId, message, attachmentIds, modelId: modelId || '' })
+        const pending = prepareRunSend(pendingSendRef.current, fingerprint, previousRunId, previousWaitingMessageId)
+        pendingSendRef.current = pending
+        if (!pending.runId || !pending.replyToMessageId) {
           lastEventIdRef.current = null
           streamingDeltaIdsRef.current.clear()
           setStreamingText(null)
         }
-        const run = waitingRunId && waitingMessageId
-          ? await runApi.submitInput(waitingRunId, message, waitingMessageId, attachmentIds, modelId, key)
-          : await runApi.create(sessionId, message, attachmentIds, modelId, key)
-        if (sessionGenerationRef.current !== generation) return
-        pendingSendRef.current = null
-        activeRunIdRef.current = run.id
-        waitingMessageIdRef.current = run.waiting_message_id || null
-        await refresh()
-        if (sessionGenerationRef.current !== generation) return
-        startRunStream(run.id)
+        acceptedRun = pending.runId && pending.replyToMessageId
+          ? await runApi.submitInput(pending.runId, message, pending.replyToMessageId, attachmentIds, modelId, pending.key)
+          : await runApi.create(sessionId, message, attachmentIds, modelId, pending.key)
       } catch (e) {
         if (sessionGenerationRef.current !== generation) return
         const sendErr = e instanceof Error ? e : new Error('Run 创建失败')
+        activeRunIdRef.current = previousRunId
+        waitingMessageIdRef.current = previousWaitingMessageId
+        setSession((prev) => prev ? { ...prev, status: previousStatus } : prev)
         setError(sendErr)
         setLastSendError(sendErr)
-        setStreaming(false)
-        toast.error(`消息发送失败：${sendErr.message}`)
+        setStreaming(previousStatus === 'running')
+        if (previousRunId) startRunStream(previousRunId)
         throw sendErr
       }
+      if (sessionGenerationRef.current !== generation) return
+      // POST 已明确成功，历史接口故障也不能回滚成发送失败并诱导重复发送。
+      pendingSendRef.current = null
+      applyRun(acceptedRun)
+      try {
+        await loadSession()
+      } catch {
+        if (sessionGenerationRef.current !== generation) return
+        toast.error('消息已发送，历史暂时加载失败，正在继续接收执行结果')
+      }
+      if (sessionGenerationRef.current === generation && activeRunIdRef.current === acceptedRun.id) {
+        startRunStream(acceptedRun.id)
+      }
     },
-    [sessionId, refresh, startRunStream, stopRunStream]
+    [sessionId, session?.status, loadSession, applyRun, startRunStream, stopRunStream]
   )
 
   const cancelRun = useCallback(async () => {

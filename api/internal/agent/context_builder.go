@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"unicode/utf8"
 
+	"github.com/bytedance/sonic"
+
 	"github.com/Huang131/go-manus/api/internal/llmcore"
 	"github.com/Huang131/go-manus/api/internal/model"
 )
@@ -76,7 +78,13 @@ func (b *ContextBuilder) Compact(messages []llmcore.Message, tools []llmcore.Too
 	prefix := append([]llmcore.Message(nil), messages[:prefixEnd]...)
 
 	currentIndex := -1
-	for i := len(messages) - 1; i >= prefixEnd; i-- {
+	last := len(messages) - 1
+	// 重试时，仍须把真正的用户问题和随后的工具结果计入必选上下文。
+	if last >= prefixEnd+2 && messages[last].Role == model.RoleUser && messages[last].ContentText == emptyLLMRetryPrompt &&
+		messages[last-1].Role == model.RoleAssistant && messages[last-1].ContentText == "" && len(messages[last-1].ToolCalls) == 0 {
+		last -= 2
+	}
+	for i := last; i >= prefixEnd; i-- {
 		if messages[i].Role == model.RoleUser {
 			currentIndex = i
 			break
@@ -101,14 +109,11 @@ func (b *ContextBuilder) selectMessages(prefix, history, required []llmcore.Mess
 	if err != nil {
 		return nil, err
 	}
-	requiredCost, err := b.estimateMessages(required)
+	required, requiredCost, err := b.fitRequired(required, budget-used)
 	if err != nil {
 		return nil, err
 	}
 	used += requiredCost
-	if used > budget {
-		return nil, ErrContextLimitExceeded
-	}
 
 	groups := completeConversationGroups(history)
 	selected := make([][]llmcore.Message, 0, len(groups))
@@ -205,11 +210,21 @@ func completeConversationGroups(messages []llmcore.Message) [][]llmcore.Message 
 type approximateTokenEstimator struct{}
 
 func (approximateTokenEstimator) EstimateMessage(message llmcore.Message) (int, error) {
+	// 工具正文、附件文本和长回复直接按字符计费，避免每轮转义和复制这些大字段。
+	text, reasoning := message.ContentText, message.Reasoning
+	message.ContentText, message.Reasoning = "", ""
 	payload, err := json.Marshal(message)
 	if err != nil {
 		return 0, err
 	}
-	return approximateTokens(string(payload)) + 4, nil
+	cost := approximateTokens(string(payload)) + 4
+	if text != "" {
+		cost += approximateTokens(text) + 4
+	}
+	if reasoning != "" {
+		cost += approximateTokens(reasoning) + 4
+	}
+	return cost, nil
 }
 
 func (approximateTokenEstimator) EstimateTools(tools []llmcore.ToolSpec) (int, error) {
@@ -224,6 +239,85 @@ func (approximateTokenEstimator) EstimateTools(tools []llmcore.ToolSpec) (int, e
 }
 
 func approximateTokens(content string) int {
-	characters := utf8.RuneCountInString(content)
-	return (characters + 3) / 4
+	ascii := 0
+	other := 0
+	for _, r := range content {
+		if r < utf8.RuneSelf {
+			ascii++
+		} else {
+			// 中文等非 ASCII 字符按每字一个 token 估算。
+			other++
+		}
+	}
+	return (ascii+3)/4 + other
+}
+
+// fitRequired 先保留完整消息；超限时按同一上限逐步缩短长工具结果，
+// 每次从原文生成预览，不改变调用顺序、调用 ID 和未超限的结果。
+func (b *ContextBuilder) fitRequired(messages []llmcore.Message, budget int) ([]llmcore.Message, int, error) {
+	total, err := b.estimateMessages(messages)
+	if err != nil || total <= budget {
+		return messages, total, err
+	}
+	if budget <= 0 {
+		return nil, 0, ErrContextLimitExceeded
+	}
+	result := append([]llmcore.Message(nil), messages...)
+	// 按剩余 token 预算给预览设置初始字节上限，随后用实际估算器校验。
+	limit := budget * 4
+	for {
+		reduced := false
+		for i, message := range messages {
+			if message.Role != model.RoleTool || len(message.ContentText) <= limit {
+				continue
+			}
+			preview, err := compactToolResult(message.ContentText, limit)
+			if err != nil {
+				return nil, 0, err
+			}
+			if len(preview) < len(result[i].ContentText) {
+				result[i].ContentText = preview
+				reduced = true
+			}
+		}
+		if reduced {
+			total, err = b.estimateMessages(result)
+			if err != nil || total <= budget {
+				return result, total, err
+			}
+		}
+		if limit == 0 {
+			return nil, 0, ErrContextLimitExceeded
+		}
+		limit /= 2
+	}
+}
+
+// compactToolResult 始终返回合法 JSON。只截取预览字符串，避免截断 UTF-8 或破坏工具返回结构。
+func compactToolResult(content string, limit int) (string, error) {
+	var preview struct {
+		Success   bool   `json:"success"`
+		Truncated bool   `json:"truncated"`
+		Data      string `json:"data"`
+	}
+	// 工具结果由 ToolResult.LLMJSON 生成，只读取 success，避免反复复制和解析大段 data。
+	status, err := sonic.GetFromString(content, "success")
+	if err != nil {
+		return "", fmt.Errorf("decode tool result: %w", err)
+	}
+	preview.Success, err = status.Bool()
+	if err != nil {
+		return "", fmt.Errorf("decode tool success: %w", err)
+	}
+	preview.Truncated = true
+	head, tail := limit/2, len(content)-limit/2
+	for head > 0 && !utf8.RuneStart(content[head]) {
+		head--
+	}
+	for tail < len(content) && !utf8.RuneStart(content[tail]) {
+		tail++
+	}
+	preview.Data = content[:head] + "…" + content[tail:]
+	encoded, err := json.Marshal(preview)
+	return string(encoded), err
 }

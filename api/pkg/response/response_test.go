@@ -1,9 +1,13 @@
 package response
 
 import (
+	"github.com/Huang131/go-manus/api/pkg/logger"
 	"github.com/bytedance/sonic"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Huang131/go-manus/api/internal/apperr"
@@ -127,5 +131,25 @@ func TestFromError_GenericError(t *testing.T) {
 	}
 	if resp.Msg != "internal server error" {
 		t.Fatalf("FromError() msg = %q, want %q", resp.Msg, "internal server error")
+	}
+}
+
+func TestFromErrorLogsCauseWithRequestIDOnlyOnServer(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.log")
+	if err := logger.InitWithConfig(logger.Config{Filename: path}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = logger.Init(logger.LevelInfo) })
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	req := httptest.NewRequest(http.MethodGet, "/data", nil)
+	c.Request = req.WithContext(logger.WithRequestID(req.Context(), "test-correlation"))
+	FromError(c, apperr.ToInternal(http.ErrServerClosed))
+	if w.Code != 500 || strings.Contains(w.Body.String(), http.ErrServerClosed.Error()) {
+		t.Fatalf("unexpected public error: %s", w.Body.String())
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(data), "test-correlation") || !strings.Contains(string(data), http.ErrServerClosed.Error()) {
+		t.Fatalf("missing cause or request id in log: %v %s", err, data)
 	}
 }

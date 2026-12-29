@@ -52,7 +52,6 @@ export const sessionApi = {
     const controller = new AbortController();
 
     const startStream = async () => {
-      let parseError = false;
       try {
         const stream = await createSSEStream("/sessions/stream", {}, {
           signal: controller.signal,
@@ -76,21 +75,16 @@ export const sessionApi = {
               onSessions(sessions as Session[]);
             }
           },
-          (error) => {
-            if (!controller.signal.aborted && onError) {
-              parseError = true;
-              onError(error);
-            }
-          }
         );
 
         // 流正常结束（服务端关闭连接），通知上层以便重连
-        if (!controller.signal.aborted && onError && !parseError) {
+        if (!controller.signal.aborted && onError) {
           onError(new StreamEndError());
         }
       } catch (error) {
-        if (!controller.signal.aborted && onError) {
-          onError(
+        if (!controller.signal.aborted) {
+          controller.abort();
+          onError?.(
             error instanceof Error ? error : new Error("SSE 连接失败")
           );
         }

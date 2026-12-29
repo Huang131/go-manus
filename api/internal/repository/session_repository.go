@@ -206,8 +206,38 @@ func (r *PostgresSessionRepository) Update(ctx context.Context, session *model.S
 // Delete 删除会话（软删除）
 // 设置 deleted_at 时间戳，会话关联的文件在过期后会被自动清理
 func (r *PostgresSessionRepository) Delete(ctx context.Context, id string) error {
-	query := `UPDATE sessions SET deleted_at = NOW() WHERE id = $1 AND deleted_at IS NULL`
-	return r.execSessionWrite(ctx, query, id)
+	return r.WithTx(ctx, func(repo SessionRepository) error {
+		bound := repo.(*PostgresSessionRepository)
+		var deletedAt sql.NullTime
+		err := bound.queryer().QueryRow(ctx, `
+			SELECT deleted_at FROM sessions WHERE id = $1 FOR UPDATE
+		`, id).Scan(&deletedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return apperr.ErrSessionNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if deletedAt.Valid {
+			return apperr.ErrSessionNotFound
+		}
+		var activeCount int
+		if err := bound.queryer().QueryRow(ctx, `
+			SELECT COUNT(*) FROM runs
+			WHERE session_id = $1
+			  AND status IN ('pending', 'running', 'waiting_input', 'cancelling')
+		`, id).Scan(&activeCount); err != nil {
+			return err
+		}
+		if activeCount > 0 {
+			return ErrActiveRunExists
+		}
+		_, err = bound.queryer().Exec(ctx, `
+			UPDATE sessions SET deleted_at = NOW()
+			WHERE id = $1 AND deleted_at IS NULL
+		`, id)
+		return err
+	})
 }
 
 // UpdateTitle 更新会话标题

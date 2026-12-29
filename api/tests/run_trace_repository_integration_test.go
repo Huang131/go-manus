@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Huang131/go-manus/api/internal/model"
 	"github.com/Huang131/go-manus/api/internal/repository"
@@ -89,4 +90,23 @@ func TestRunTraceRepositoryAppendAssignsDistinctSequencesConcurrently(t *testing
 	for index, event := range eventsByRunID[run.ID] {
 		require.EqualValues(t, index+1, event.Sequence)
 	}
+}
+
+// 续租只更新非键列，不能因此阻塞同一 Run 的独立追踪写入。
+func TestRunTraceRepositoryAppendDuringLeaseUpdate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	sessionID := createSessionForTest(t)
+	t.Cleanup(func() { CleanupSession(t, sessionID) })
+	run := newRunForTest(sessionID, uuid.NewString())
+	_, _, err := testRunRepository(t).CreateWithInitialMessage(ctx, run, initialRunMessage(run))
+	require.NoError(t, err)
+	tx, err := testDB.Pool.Begin(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback(context.Background())
+	_, err = tx.Exec(ctx, "UPDATE runs SET updated_at = NOW() WHERE id = $1", run.ID)
+	require.NoError(t, err)
+	require.NoError(t, repository.NewRunTraceRepository(testDB).Append(ctx, run.ID, &model.RunTraceEvent{
+		Type: model.EventTypeStep, Data: json.RawMessage(`{"step":{"id":"step-1"}}`),
+	}))
 }

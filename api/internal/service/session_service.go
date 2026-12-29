@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"strconv"
 	"strings"
@@ -108,7 +109,11 @@ func (s *DefaultSessionService) ListSessions(ctx context.Context, limit, offset 
 // 仓储层以 RowsAffected==0 判定会话不存在并返回 ErrSessionNotFound，
 // 因此这里不前置查询，避免多一次数据库往返。
 func (s *DefaultSessionService) DeleteSession(ctx context.Context, id string) error {
-	return s.repo.Delete(ctx, id)
+	err := s.repo.Delete(ctx, id)
+	if errors.Is(err, repository.ErrActiveRunExists) {
+		return apperr.Conflict("会话存在正在执行的 Run")
+	}
+	return err
 }
 
 // ClearUnreadCount 清空未读数

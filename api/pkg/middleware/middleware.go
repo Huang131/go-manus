@@ -1,6 +1,9 @@
 package middleware
 
 import (
+	"errors"
+	"io"
+	"net/http"
 	"runtime/debug"
 	"time"
 
@@ -12,6 +15,42 @@ import (
 	"github.com/Huang131/go-manus/api/pkg/logger"
 	"github.com/Huang131/go-manus/api/pkg/response"
 )
+
+const maxRequestBodyBytes = 100 << 20
+
+// RequestBodyLimit 为所有 HTTP 入口设置统一请求体上限，避免服务只依赖 nginx 配置。
+func RequestBodyLimit() gin.HandlerFunc {
+	return requestBodyLimit(maxRequestBodyBytes)
+}
+
+func requestBodyLimit(maxBytes int64) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.ContentLength > maxBytes {
+			response.FromError(c, &http.MaxBytesError{Limit: maxBytes})
+			c.Abort()
+			return
+		}
+		if c.Request.Body != nil {
+			c.Request.Body = &limitedBody{http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes), c}
+		}
+		c.Next()
+	}
+}
+
+// 分块请求可能没有 Content-Length，记录实际超限错误，防止绑定层把它包装成普通参数错误。
+type limitedBody struct {
+	io.ReadCloser
+	ctx *gin.Context
+}
+
+func (b *limitedBody) Read(buf []byte) (int, error) {
+	n, err := b.ReadCloser.Read(buf)
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		_ = b.ctx.Error(err)
+	}
+	return n, err
+}
 
 // Recovery 错误恢复中间件
 func Recovery() gin.HandlerFunc {
@@ -60,14 +99,25 @@ func Logger() gin.HandlerFunc {
 
 // CORS CORS 中间件
 // 当前路由未配置鉴权中间件，CORS 仅负责跨域策略。
-// 同时显式放行 SSE 所需的 Last-Event-ID 头与常见 Content-Type。
-func CORS() gin.HandlerFunc {
+// 未列入白名单的跨域请求不返回 Access-Control-Allow-Origin。
+// 同时显式放行 SSE 游标和 Run 幂等请求头。
+func CORS(allowedOrigins ...string) gin.HandlerFunc {
 	config := cors.DefaultConfig()
-	config.AllowAllOrigins = true
-	config.AllowCredentials = false // 配合 AllowAllOrigins，避免 gin-contrib/cors 拒绝
+	if len(allowedOrigins) == 0 {
+		allowedOrigins = []string{"http://localhost:3000", "http://127.0.0.1:3000"}
+	}
+	config.AllowOriginFunc = func(origin string) bool {
+		for _, allowed := range allowedOrigins {
+			if origin == allowed {
+				return true
+			}
+		}
+		return false
+	}
+	config.AllowCredentials = false
 	config.AllowMethods = []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
-	config.AllowHeaders = []string{"Origin", "Content-Type", "Accept", "Authorization", "X-Requested-With", "Last-Event-ID"}
-	config.ExposeHeaders = []string{"Content-Length", "Content-Type"}
+	config.AllowHeaders = []string{"Origin", "Content-Type", "Accept", "Authorization", "X-Requested-With", "Last-Event-ID", "Idempotency-Key"}
+	config.ExposeHeaders = []string{"Content-Length", "Content-Type", "X-Request-ID"}
 	return cors.New(config)
 }
 

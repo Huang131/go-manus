@@ -166,45 +166,46 @@ func (q *RedisStreamMessageQueue) GetBlocking(ctx context.Context, streamName st
 // GetBlockingBatch 阻塞读取一批消息，返回严格位于 startID 之后的事件。
 // COUNT 限制单次响应大小，避免 token 增量积压时产生过大的 SSE 批次。
 func (q *RedisStreamMessageQueue) GetBlockingBatch(ctx context.Context, streamName string, startID string, count int, timeout ...time.Duration) ([]StreamMessage, error) {
-	blockTimeout := resolveBlockTimeout(timeout...)
+	return q.readBatch(ctx, streamName, startID, count, resolveBlockTimeout(timeout...))
+}
+
+// ReadAvailableBatch 仅读取已到达的事件，用于终态回放。
+func (q *RedisStreamMessageQueue) ReadAvailableBatch(ctx context.Context, streamName string, startID string, count int) ([]StreamMessage, error) {
+	return q.readBatch(ctx, streamName, startID, count, -1)
+}
+
+func (q *RedisStreamMessageQueue) readBatch(ctx context.Context, streamName string, startID string, count int, block time.Duration) ([]StreamMessage, error) {
 	if startID == "" {
 		startID = "$"
 	}
 	if count <= 0 {
 		count = 1
 	}
-
-	for {
-		result, err := q.client.XRead(ctx, &redis.XReadArgs{
-			Streams: []string{streamName, startID},
-			Count:   int64(count),
-			Block:   blockTimeout,
-		}).Result()
-
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-		}
-		if err == redis.Nil {
-			continue
-		}
-		if err != nil {
-			return nil, fmt.Errorf("XRead batch failed: %w", err)
-		}
-
-		messages := make([]StreamMessage, 0, count)
-		for _, stream := range result {
-			for _, msg := range stream.Messages {
-				data, err := decodeStreamData(msg.Values["data"])
-				if err != nil {
-					return nil, err
-				}
-				messages = append(messages, StreamMessage{ID: msg.ID, Data: data})
-			}
-		}
-		return messages, nil
+	result, err := q.client.XRead(ctx, &redis.XReadArgs{
+		Streams: []string{streamName, startID},
+		Count:   int64(count),
+		Block:   block,
+	}).Result()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
+	if err == redis.Nil {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("XRead batch failed: %w", err)
+	}
+	messages := make([]StreamMessage, 0, count)
+	for _, stream := range result {
+		for _, msg := range stream.Messages {
+			data, err := decodeStreamData(msg.Values["data"])
+			if err != nil {
+				return nil, err
+			}
+			messages = append(messages, StreamMessage{ID: msg.ID, Data: data})
+		}
+	}
+	return messages, nil
 }
 
 // Clear 清空消息队列

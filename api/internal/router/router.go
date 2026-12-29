@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"github.com/gin-gonic/gin"
 
 	"github.com/Huang131/go-manus/api/internal/handler"
@@ -8,12 +9,28 @@ import (
 
 // Handlers 所有 Handler 的容器
 type Handlers struct {
-	Session   *handler.SessionHandler
-	File      *handler.FileHandler
-	Status    *handler.StatusHandler
-	AppConfig *handler.AppConfigHandler
-	LLMModel  *handler.LLMModelHandler
-	Run       *handler.RunHandler
+	StreamContext context.Context
+	Session       *handler.SessionHandler
+	File          *handler.FileHandler
+	Status        *handler.StatusHandler
+	AppConfig     *handler.AppConfigHandler
+	LLMModel      *handler.LLMModelHandler
+	Run           *handler.RunHandler
+}
+
+// streamHandler 把应用停服通知限定到长连接，普通请求仍可完成事务。
+func (h *Handlers) streamHandler(next gin.HandlerFunc) gin.HandlerFunc {
+	if h.StreamContext == nil {
+		return next
+	}
+	return func(c *gin.Context) {
+		ctx, cancel := context.WithCancel(c.Request.Context())
+		defer cancel()
+		stop := context.AfterFunc(h.StreamContext, cancel)
+		defer stop()
+		c.Request = c.Request.WithContext(ctx)
+		next(c)
+	}
 }
 
 // SetupRoutes 设置所有路由
@@ -31,8 +48,8 @@ func SetupRoutes(engine *gin.Engine, h *Handlers) {
 		sessions := api.Group("/sessions")
 		{
 			sessions.POST("", h.Session.Create)
-			sessions.GET("/stream", h.Session.Stream)  // SSE 流式推送所有会话
-			sessions.POST("/stream", h.Session.Stream) // 同时支持 POST（前端 createSSEStream 默认用 POST）
+			sessions.GET("/stream", h.streamHandler(h.Session.Stream))  // SSE 流式推送所有会话
+			sessions.POST("/stream", h.streamHandler(h.Session.Stream)) // 同时支持 POST（前端 createSSEStream 默认用 POST）
 			sessions.GET("", h.Session.List)
 			sessions.GET("/:id", h.Session.Get)
 			sessions.POST("/:id/delete", h.Session.Delete) // 对齐原项目
@@ -53,7 +70,7 @@ func SetupRoutes(engine *gin.Engine, h *Handlers) {
 				runs.POST("/:runId/input", h.Run.SubmitInput)
 				runs.GET("/:runId", h.Run.Get)
 				runs.POST("/:runId/cancel", h.Run.Cancel)
-				runs.GET("/:runId/events", h.Run.Events)
+				runs.GET("/:runId/events", h.streamHandler(h.Run.Events))
 			}
 			// Session 子资源统一使用 :id，避免 Gin 将同一路径层级的
 			// :id 与 :sessionId 识别为相互冲突的通配符。

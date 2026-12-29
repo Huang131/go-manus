@@ -70,9 +70,20 @@ type Message struct {
 	// 推理过程（reasoning 模型的思考内容）
 	// 注意：Agent 不会把 reasoning 直接展示给用户，但可审计
 	Reasoning string `json:"reasoning,omitempty"`
+	// ReasoningBlocks 仅在模型交互中保留，签名和脱敏数据不进入通用消息 JSON。
+	ReasoningBlocks []ReasoningBlock `json:"-"`
 
 	// 工具结果消息专用
 	ToolCallID string `json:"tool_call_id,omitempty"`
+}
+
+// ReasoningBlock 保存 reasoning provider 返回的可验证思考块。
+type ReasoningBlock struct {
+	Index     int    `json:"index,omitempty"`
+	Type      string `json:"type"`
+	Thinking  string `json:"thinking,omitempty"`
+	Signature string `json:"signature,omitempty"`
+	Data      string `json:"data,omitempty"`
 }
 
 // ToolCallFunction 工具调用的函数信息（对应 OpenAI 的 tool_calls[].function 结构）
@@ -172,7 +183,8 @@ type LLMDelta struct {
 	// ContentText 文本增量
 	ContentText string `json:"content_text,omitempty"`
 	// Reasoning 推理内容增量
-	Reasoning string `json:"reasoning,omitempty"`
+	Reasoning       string           `json:"reasoning,omitempty"`
+	ReasoningBlocks []ReasoningBlock `json:"-"`
 
 	// ToolCalls 工具调用增量（仅在 tool_call 起始或参数追加时出现）
 	// Index 标识是同一个 tool_call 的第几段（用于跨 chunk 拼接 arguments）

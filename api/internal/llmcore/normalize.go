@@ -1,6 +1,11 @@
 package llmcore
 
-import "github.com/Huang131/go-manus/api/internal/model"
+import (
+	"maps"
+	"slices"
+
+	"github.com/Huang131/go-manus/api/internal/model"
+)
 
 // MergeDeltas 把流式 delta 累积成完整 response
 // 用于在流结束时把 content 拼起来
@@ -10,8 +15,8 @@ func MergeDeltas(modelName string, deltas []LLMDelta) *LLMResponse {
 		FinishReason: FinishReasonStop,
 		Message:      Message{Role: model.RoleAssistant},
 	}
-	var argsBuf = make(map[int]string)
-	var currentCalls []ToolCall
+	toolCalls := make(map[int]*ToolCall)
+	reasoningBlocks := make(map[int]*ReasoningBlock)
 
 	for _, d := range deltas {
 		if d.ContentText != "" {
@@ -20,27 +25,38 @@ func MergeDeltas(modelName string, deltas []LLMDelta) *LLMResponse {
 		if d.Reasoning != "" {
 			resp.Message.Reasoning += d.Reasoning
 		}
+		for _, block := range d.ReasoningBlocks {
+			current := reasoningBlocks[block.Index]
+			if current == nil {
+				current = &ReasoningBlock{Index: block.Index, Type: block.Type}
+				reasoningBlocks[block.Index] = current
+			}
+			if block.Type != "" {
+				current.Type = block.Type
+			}
+			current.Thinking += block.Thinking
+			current.Signature += block.Signature
+			current.Data += block.Data
+		}
 		for _, tcd := range d.ToolCalls {
-			// 跨 chunk 拼 arguments
 			if tcd.Index < 0 {
 				continue
 			}
-			// 扩列
-			for len(currentCalls) <= tcd.Index {
-				currentCalls = append(currentCalls, ToolCall{})
+			current := toolCalls[tcd.Index]
+			if current == nil {
+				current = &ToolCall{}
+				toolCalls[tcd.Index] = current
 			}
 			if tcd.ID != "" {
-				currentCalls[tcd.Index].ID = tcd.ID
+				current.ID = tcd.ID
 			}
 			if tcd.Type != "" {
-				currentCalls[tcd.Index].Type = tcd.Type
+				current.Type = tcd.Type
 			}
 			if tcd.Name != "" {
-				currentCalls[tcd.Index].Function.Name = tcd.Name
+				current.Function.Name = tcd.Name
 			}
-			if tcd.ArgumentsDelta != "" {
-				argsBuf[tcd.Index] += tcd.ArgumentsDelta
-			}
+			current.Function.Arguments += tcd.ArgumentsDelta
 		}
 		if d.FinishReason != "" {
 			resp.FinishReason = d.FinishReason
@@ -50,13 +66,13 @@ func MergeDeltas(modelName string, deltas []LLMDelta) *LLMResponse {
 		}
 	}
 
-	// 收尾：把 argsBuf 注入 currentCalls
-	for i := range currentCalls {
-		if args, ok := argsBuf[i]; ok {
-			currentCalls[i].Function.Arguments = args
-		}
+	// 内容块索引包含思考和文本。按实际索引排序，避免为非工具块创建空工具。
+	for _, index := range slices.Sorted(maps.Keys(toolCalls)) {
+		resp.Message.ToolCalls = append(resp.Message.ToolCalls, *toolCalls[index])
 	}
-	resp.Message.ToolCalls = currentCalls
+	for _, index := range slices.Sorted(maps.Keys(reasoningBlocks)) {
+		resp.Message.ReasoningBlocks = append(resp.Message.ReasoningBlocks, *reasoningBlocks[index])
+	}
 
 	// finish_reason 为 canonical 的 tool_calls 才保留工具调用
 	if !isToolCallFinishReason(resp.FinishReason) {

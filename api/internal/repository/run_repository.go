@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Huang131/go-manus/api/internal/apperr"
 	"github.com/Huang131/go-manus/api/internal/infrastructure"
 	"github.com/Huang131/go-manus/api/internal/model"
 	"github.com/bytedance/sonic"
@@ -128,6 +129,12 @@ func (r *PostgresRunRepository) CreateWithInitialMessage(ctx context.Context, ru
 	}
 	err = r.WithTx(ctx, func(repo RunRepository) error {
 		bound := repo.(*PostgresRunRepository)
+		// Session 删除和 Run 创建必须争抢同一把 sessions 行锁。
+		// 这样删除事务要么先看到新 Run 并返回冲突，要么创建事务看到已删除会话并失败，
+		// 避免“先校验会话、后写 Run”之间出现孤儿执行。
+		if err := bound.lockActiveSession(ctx, run.SessionID); err != nil {
+			return err
+		}
 		if err := bound.insertRun(ctx, run); err != nil {
 			return fmt.Errorf("insert run: %w", err)
 		}
@@ -154,6 +161,19 @@ func (r *PostgresRunRepository) CreateWithInitialMessage(ctx context.Context, ru
 		return nil, false, fmt.Errorf("load idempotent run after unique constraint: %w", err)
 	}
 	return existing, false, nil
+}
+
+func (r *PostgresRunRepository) lockActiveSession(ctx context.Context, sessionID string) error {
+	var id string
+	err := r.queryer().QueryRow(ctx, `
+		SELECT id FROM sessions
+		WHERE id = $1 AND deleted_at IS NULL
+		FOR UPDATE
+	`, sessionID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return apperr.NotFound("session not found")
+	}
+	return err
 }
 
 func isUniqueConstraint(err error, constraint string) bool {

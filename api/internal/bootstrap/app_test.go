@@ -786,3 +786,74 @@ func TestNormalizeFactoriesFullInjection(t *testing.T) {
 // ============================================================================
 // mock 类型补充
 // ============================================================================
+
+// 真实连接同时进入 SSE 和普通路由。只有 SSE 退出后才允许普通请求完成。
+func TestShutdownDrainsNormalRequestAfterStreamExits(t *testing.T) {
+	app, err := Build(&config.Config{}, Options{EnableRoutes: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	app.Engine.GET("/inflight", func(c *gin.Context) {
+		close(started)
+		select {
+		case <-release:
+			c.Status(http.StatusNoContent)
+		case <-c.Request.Context().Done():
+			c.Status(http.StatusRequestTimeout)
+		}
+	})
+	streamEntered := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/sessions/stream" {
+			close(streamEntered)
+		}
+		app.Engine.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	app.Server = server.Config
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	get := func(path string) <-chan int {
+		ch := make(chan int, 1)
+		go func() {
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+path, nil)
+			resp, err := server.Client().Do(req)
+			if err != nil {
+				ch <- 0
+				return
+			}
+			defer resp.Body.Close()
+			ch <- resp.StatusCode
+		}()
+		return ch
+	}
+	stream := get("/api/sessions/stream")
+	ordinary := get("/inflight")
+	for _, entered := range []chan struct{}{streamEntered, started} {
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatal("requests did not start")
+		}
+	}
+	done := make(chan error, 1)
+	go func() { done <- app.Shutdown(ctx) }()
+	if status := <-stream; status != http.StatusOK {
+		t.Fatalf("SSE status = %d", status)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("shutdown finished before ordinary request: %v", err)
+	default:
+	}
+	close(release)
+	if status := <-ordinary; status != http.StatusNoContent {
+		t.Fatalf("ordinary status = %d", status)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

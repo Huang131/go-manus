@@ -80,16 +80,17 @@ type MCPContent struct {
 // StdioMCPClient 基于 stdio 的 MCP 客户端
 //
 // 并发模型：
-//   - closed 用 atomic.Bool 管理，Close 幂等自治，不持锁
-//   - cmd/reader/stdin 在 Connect 成功后只读，Close 后资源不可用
-//   - 不需要 sync.Mutex，所有并发安全由 atomic + 资源回收顺序保证
+//   - gate 串行化请求，排队时仍能响应取消
+//   - resourceMu 保护 stdin/stdout/reader 的生命周期，Close 可以中断阻塞读取
+//   - closed 用 atomic.Bool 管理，Close 幂等
 type StdioMCPClient struct {
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
 	stdout     io.ReadCloser
 	reader     *bufio.Reader
 	nextID     int
-	mu         sync.Mutex // 串行化 ID 分配与请求-响应读取（共享 bufio 不允许并发）
+	gate       chan struct{}
+	resourceMu sync.RWMutex // 保护 stdio 资源指针，允许 Close 中断正在读取的请求
 	closed     atomic.Bool
 	serverName string
 	env        map[string]string
@@ -107,6 +108,7 @@ func NewStdioMCPClient(serverName string, cfg StdioMCPClientConfig) *StdioMCPCli
 	return &StdioMCPClient{
 		serverName: serverName,
 		nextID:     1,
+		gate:       make(chan struct{}, 1),
 		cmd:        exec.Command(cfg.Command, cfg.Args...),
 		env:        cfg.Env,
 	}
@@ -114,8 +116,38 @@ func NewStdioMCPClient(serverName string, cfg StdioMCPClientConfig) *StdioMCPCli
 
 // 连接到 MCP 服务器
 func (c *StdioMCPClient) Connect(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.startProcess(); err != nil {
+		return err
+	}
+	if err := c.sendInitialize(ctx); err != nil {
+		_ = c.Close()
+		return fmt.Errorf("failed to initialize MCP server: %w", err)
+	}
+	if c.closed.Load() {
+		return ErrClientClosed
+	}
+	logger.Info("MCP 服务器已启动", logger.String("server", c.serverName))
+	return nil
+}
+
+// startProcess 与 Close 互斥，保证子进程和三个管道引用一起交给客户端。
+func (c *StdioMCPClient) startProcess() error {
+	c.resourceMu.Lock()
+	defer c.resourceMu.Unlock()
+	if c.closed.Load() {
+		return ErrClientClosed
+	}
 	if c.cmd == nil {
 		return ErrClientNotInitialized
+	}
+	if c.cmd.Process != nil {
+		return errors.New("MCP client already connected")
 	}
 
 	// 设置环境变量
@@ -161,51 +193,27 @@ func (c *StdioMCPClient) Connect(ctx context.Context) error {
 	c.stdin = stdinWriter
 	c.stdout = stdoutReader
 	c.reader = bufio.NewReader(stdoutReader)
-
-	// 发送 initialize 请求
-	if err := c.sendInitialize(ctx); err != nil {
-		// 错误路径：标记 closed + 回收进程。不调 c.Close()，避免重复清理
-		c.closed.Store(true)
-		c.cleanup()
-		return fmt.Errorf("failed to initialize MCP server: %w", err)
-	}
-
-	logger.Info("MCP 服务器已启动",
-		logger.String("server", c.serverName),
-		logger.String("command", c.cmd.Path))
-
 	return nil
 }
 
-// cleanup 清理所有资源（内部使用，不检查 closed 状态）
+// cleanup 先摘除所有资源，随后在锁外中断读写并回收子进程。
 func (c *StdioMCPClient) cleanup() {
-	// 关闭 stdin
-	if c.stdin != nil {
-		c.stdin.Close()
-		c.stdin = nil
+	c.resourceMu.Lock()
+	stdin, stdout, cmd := c.stdin, c.stdout, c.cmd
+	c.stdin, c.stdout, c.reader, c.cmd = nil, nil, nil, nil
+	c.resourceMu.Unlock()
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
 	}
-
-	// 关闭 stdout
-	if c.stdout != nil {
-		c.stdout.Close()
-		c.stdout = nil
+	if stdin != nil {
+		_ = stdin.Close()
 	}
-
-	// 终止进程
-	c.terminateProcess()
-}
-
-// terminateProcess 强制终止子进程并等待回收。
-// 设计为无锁调用，供错误路径使用。
-// 不要在持锁状态下调用，否则 cmd.Wait() 可能在持锁状态下阻塞。
-func (c *StdioMCPClient) terminateProcess() {
-	if c.cmd == nil || c.cmd.Process == nil {
-		return
+	if stdout != nil {
+		_ = stdout.Close()
 	}
-	_ = c.cmd.Process.Kill()
-	// Wait 不能漏：否则子进程会变成 zombie
-	_ = c.cmd.Wait()
-	c.cmd = nil
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Wait()
+	}
 }
 
 // 返回配置中的环境变量
@@ -219,7 +227,7 @@ func (c *StdioMCPClient) getEnv() map[string]string {
 // Close 关闭连接
 //
 // 幂等设计：用 atomic.Bool.CompareAndSwap 保证只清理一次。
-// 不持锁，可从任何 goroutine 调用（包括持锁代码路径），不会自递归死锁。
+// 无需获取请求串行锁，正在阻塞的读写可被中断。
 func (c *StdioMCPClient) Close() error {
 	if !c.closed.CompareAndSwap(false, true) {
 		return nil // 已关闭，幂等返回
@@ -235,8 +243,29 @@ func (c *StdioMCPClient) Close() error {
 // 在串行锁内分配请求 ID、发送一条 JSON-RPC 请求并读取一条响应，
 // 供 initialize / ListTools / CallTool 复用，消除重复的请求-响应样板。
 func (c *StdioMCPClient) call(ctx context.Context, method string, params map[string]interface{}) (*MCPResponse, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if c.gate == nil {
+		return nil, ErrClientNotInitialized
+	}
+	select {
+	case c.gate <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-c.gate }()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.resourceMu.RLock()
+	if c.closed.Load() || c.stdin == nil || c.reader == nil {
+		c.resourceMu.RUnlock()
+		return nil, ErrClientClosed
+	}
+	stdin := c.stdin
+	reader := c.reader
+	c.resourceMu.RUnlock()
 
 	req := MCPRequest{
 		JSONRPC: mcpJSONRPCVersion,
@@ -246,71 +275,66 @@ func (c *StdioMCPClient) call(ctx context.Context, method string, params map[str
 	}
 	c.nextID++
 
-	if err := c.sendRequest(req); err != nil {
+	// 读写都可能阻塞。已发送的请求一旦取消，旧响应无法再安全复用。
+	closed := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = c.Close()
+		close(closed)
+	})
+	var resp *MCPResponse
+	err := sendRequest(stdin, req)
+	if err == nil {
+		resp, err = c.readResponse(ctx, reader)
+	}
+	if !stop() {
+		<-closed
+		return nil, ctx.Err()
+	}
+	if err != nil {
 		return nil, err
 	}
-	return c.readResponse(ctx)
+	if resp.JSONRPC != mcpJSONRPCVersion || resp.ID != req.ID {
+		return nil, fmt.Errorf("%w: response id/jsonrpc mismatch", ErrInvalidResponse)
+	}
+	return resp, nil
 }
 
 // 发送请求
-func (c *StdioMCPClient) sendRequest(req MCPRequest) error {
+func sendRequest(stdin io.Writer, req MCPRequest) error {
 	data, err := sonic.Marshal(req)
 	if err != nil {
 		return fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	data = append(data, '\n')
-	if _, err := c.stdin.Write(data); err != nil {
+	if _, err := stdin.Write(data); err != nil {
 		return fmt.Errorf("failed to write request: %w", err)
 	}
 
 	return nil
 }
 
-// readResponse 读取响应。
-// - 使用 goroutineDone channel 通知读取 goroutine 退出
-// - ctx 取消时，关闭 goroutineDone，读取 goroutine 可安全退出
-// - 避免 ctx 取消后，读取 goroutine 永久阻塞
-func (c *StdioMCPClient) readResponse(ctx context.Context) (*MCPResponse, error) {
-	type readResult struct {
-		line []byte
-		err  error
-	}
-
-	done := make(chan readResult, 1)
-	goroutineDone := make(chan struct{}) // 用于通知读取 goroutine 退出
-
-	go func() {
-		line, err := c.reader.ReadBytes('\n')
-		select {
-		case <-goroutineDone:
-			// 已被通知退出，不发送结果
-			return
-		case done <- readResult{line: line, err: err}:
-			// 结果已发送，等待 goroutineDone 关闭后退出
-			<-goroutineDone
+// readResponse 同步读取响应，跳过没有请求 ID 的 JSON-RPC 通知。
+func (c *StdioMCPClient) readResponse(ctx context.Context, reader *bufio.Reader) (*MCPResponse, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-	}()
-
-	select {
-	case <-ctx.Done():
-		close(goroutineDone) // 通知读取 goroutine 退出
-		return nil, fmt.Errorf("read response: %w", ctx.Err())
-
-	case r, ok := <-done:
-		close(goroutineDone) // 通知读取 goroutine 可以安全退出
-		if !ok {
-			return nil, ErrResponseChannelClosed
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			return nil, fmt.Errorf("failed to read response: %w", err)
 		}
-		if r.err != nil {
-			return nil, fmt.Errorf("failed to read response: %w", r.err)
+		var msg struct {
+			MCPResponse
+			Method string `json:"method"`
 		}
-
-		var resp MCPResponse
-		if err := sonic.Unmarshal(r.line, &resp); err != nil {
+		if err := sonic.Unmarshal(line, &msg); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal response: %w", err)
 		}
-		return &resp, nil
+		if msg.JSONRPC == mcpJSONRPCVersion && msg.Method != "" && msg.ID == 0 {
+			continue
+		}
+		return &msg.MCPResponse, nil
 	}
 }
 
@@ -331,6 +355,9 @@ func (c *StdioMCPClient) sendInitialize(ctx context.Context) error {
 
 // ListTools 获取工具列表
 func (c *StdioMCPClient) ListTools(ctx context.Context) ([]MCPToolInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if c.closed.Load() {
 		return nil, ErrClientClosed
 	}
@@ -368,6 +395,9 @@ func (c *StdioMCPClient) ListTools(ctx context.Context) ([]MCPToolInfo, error) {
 
 // 调用工具
 func (c *StdioMCPClient) CallTool(ctx context.Context, name string, args map[string]interface{}) (*MCPToolResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if c.closed.Load() {
 		return nil, ErrClientClosed
 	}
@@ -436,6 +466,9 @@ func parseToolInfos(result map[string]interface{}) ([]MCPToolInfo, error) {
 func parseToolResult(result map[string]interface{}) *MCPToolResult {
 	toolResult := &MCPToolResult{
 		Content: []MCPContent{}, // 确保始终返回空 slice 而非 nil
+	}
+	if isError, ok := result["isError"].(bool); ok {
+		toolResult.IsError = isError
 	}
 
 	contentRaw, ok := result["content"]
@@ -521,6 +554,20 @@ func (m *MCPClientManager) Initialize(ctx context.Context) error {
 		return nil
 	}
 
+	seen := make(map[string]struct{}, len(m.config.Servers))
+	for _, server := range m.config.Servers {
+		if server.Name == "" {
+			return errors.New("MCP server name cannot be empty")
+		}
+		if _, ok := seen[server.Name]; ok {
+			return fmt.Errorf("duplicate MCP server name %q", server.Name)
+		}
+		if _, ok := m.clients[server.Name]; ok {
+			return fmt.Errorf("MCP server %q is already initialized", server.Name)
+		}
+		seen[server.Name] = struct{}{}
+	}
+
 	for _, server := range m.config.Servers {
 		client := NewStdioMCPClient(server.Name, StdioMCPClientConfig{
 			Command: server.Command,
@@ -563,11 +610,18 @@ func (m *MCPClientManager) GetClient(name string) (MCPClient, bool) {
 // ListAllTools 获取所有 MCP 服务器的工具
 func (m *MCPClientManager) ListAllTools(ctx context.Context) (map[string][]MCPToolInfo, error) {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
+	clients := make(map[string]MCPClient, len(m.clients))
+	for name, client := range m.clients {
+		clients[name] = client
+	}
+	m.mu.RUnlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
 	result := make(map[string][]MCPToolInfo)
 
-	for name, client := range m.clients {
+	for name, client := range clients {
 		tools, err := client.ListTools(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("list MCP server %q tools: %w", name, err)

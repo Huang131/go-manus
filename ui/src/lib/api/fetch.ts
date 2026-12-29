@@ -377,9 +377,10 @@ export async function createSSEStream(
     return response.body;
   } catch (error) {
     clearTimeout(timeoutId);
-    // 忽略 AbortError，这是正常的连接中止
+    // 用户主动中止无需重试，建立连接超时则应交给上层重连。
     if (error instanceof Error && error.name === 'AbortError') {
-      throw error; // 重新抛出，让调用方处理
+      if (!externalSignal?.aborted) throw new ApiError(408, '事件流连接超时');
+      throw error;
     }
     if (error instanceof ApiError) {
       throw error;
@@ -417,7 +418,8 @@ export async function parseSSEStream(
       buffer += decoder.decode(value, { stream: true });
 
       // 标准化行尾：服务端可能使用 \r\n (CRLF)，统一转为 \n (LF)
-      buffer = buffer.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      // 当前分片末尾的 CR 要等下一个分片，避免把同一个 CRLF 当成两行。
+      buffer = buffer.replace(/\r\n/g, "\n").replace(/\r(?=.)/g, "\n");
 
       const parts = buffer.split("\n\n");
       
@@ -427,7 +429,7 @@ export async function parseSSEStream(
       // 处理完整的事件
       for (const part of parts) {
         if (part.trim()) {
-          processSSEEvent(part, onEvent, onError);
+          processSSEEvent(part, onEvent);
         }
       }
     }
@@ -436,9 +438,10 @@ export async function parseSSEStream(
     if (error instanceof Error && error.name === 'AbortError') {
       return;
     }
-    if (onError) {
-      onError(error instanceof Error ? error : new Error("读取流失败"));
-    }
+    // 中止整个读取循环，不能继续投递同一分片中错误帧之后的事件。
+    void reader.cancel().catch(() => undefined);
+    if (!onError) throw error;
+    onError(error instanceof Error ? error : new Error("读取流失败"));
   } finally {
     try {
       reader.releaseLock();
@@ -453,8 +456,7 @@ export async function parseSSEStream(
  */
 function processSSEEvent(
   eventText: string,
-  onEvent: (event: MessageEvent) => void,
-  onError?: (error: Error) => void
+  onEvent: (event: MessageEvent) => void
 ): void {
   let eventType = "message";
   let eventData = "";
@@ -480,36 +482,9 @@ function processSSEEvent(
   }
 
   if (eventData) {
-    try {
-      const data = JSON.parse(eventData.trim());
-      onEvent(
-        new MessageEvent(eventType, {
-          data,
-          lastEventId: eventId,
-        })
-      );
-    } catch (error) {
-      if (onError) {
-        onError(
-          error instanceof Error
-            ? error
-            : new Error(`解析 SSE 数据失败: ${eventData}`)
-        );
-      }
-    }
-  }
-}
-
-/**
- * 处理 SSE 缓冲区（用于处理流结束时的剩余数据）
- */
-function processSSEBuffer(
-  buffer: string,
-  onEvent: (event: MessageEvent) => void,
-  onError?: (error: Error) => void
-): void {
-  const events = buffer.split("\n\n").filter((e) => e.trim());
-  for (const event of events) {
-    processSSEEvent(event, onEvent, onError);
+    onEvent(new MessageEvent(eventType, {
+      data: JSON.parse(eventData.trim()),
+      lastEventId: eventId,
+    }));
   }
 }

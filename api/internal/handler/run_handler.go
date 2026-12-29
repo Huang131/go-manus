@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Huang131/go-manus/api/internal/apperr"
 	"github.com/Huang131/go-manus/api/internal/llm"
@@ -120,6 +121,9 @@ func resolveIdempotencyKey(headerValue, bodyValue string) (string, error) {
 	if key == "" {
 		return "", apperr.BadRequest("idempotency key is required")
 	}
+	if utf8.RuneCountInString(key) > service.MaxIdempotencyKeyLength {
+		return "", apperr.BadRequest("idempotency key is too long")
+	}
 	return key, nil
 }
 
@@ -194,11 +198,11 @@ func (h *RunHandler) Events(c *gin.Context) {
 		return
 	}
 	runID := c.Param("runId")
-	if _, err := h.app.Get(c.Request.Context(), runID); err != nil {
+	run, err := h.app.Get(c.Request.Context(), runID)
+	if err != nil {
 		response.FromError(c, err)
 		return
 	}
-	setSSEHeaders(c)
 	// SSE 读取必须继承请求取消；客户端断线后 Redis 阻塞读取才能及时释放连接。
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Minute)
 	defer cancel()
@@ -210,8 +214,19 @@ func (h *RunHandler) Events(c *gin.Context) {
 		response.FromError(c, apperr.BadRequest("invalid Last-Event-ID"))
 		return
 	}
-	for {
-		events, err := h.events.Read(ctx, runID, startID)
+	setSSEHeaders(c)
+	for ctx.Err() == nil {
+		stopped := run != nil && (run.Status.IsTerminal() || run.Status == model.RunStatusWaitingInput)
+		var events []*model.Event
+		if stopped {
+			replay, ok := h.events.(service.RunEventReplayReader)
+			if !ok {
+				return
+			}
+			events, err = replay.ReadAvailable(ctx, runID, startID)
+		} else {
+			events, err = h.events.Read(ctx, runID, startID)
+		}
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 				return
@@ -224,6 +239,7 @@ func (h *RunHandler) Events(c *gin.Context) {
 			_ = writeSSEEvent(c, "stream_error", "", []byte(`{"message":"stream temporarily unavailable"}`))
 			return
 		}
+		sawWait := false
 		for _, event := range events {
 			if event == nil {
 				continue
@@ -232,16 +248,24 @@ func (h *RunHandler) Events(c *gin.Context) {
 			if err := writeSSEEvent(c, string(event.Type), event.ID, mergeEventMetadata(ctx, event)); err != nil {
 				return
 			}
-			if event.Type == model.EventTypeDone || event.Type == model.EventTypeError || event.Type == model.EventTypeWait {
+			if event.Type == model.EventTypeDone || event.Type == model.EventTypeError {
 				return
 			}
+			sawWait = sawWait || event.Type == model.EventTypeWait
 		}
-		select {
-		case <-c.Request.Context().Done():
+		if stopped && len(events) == 0 {
 			return
-		case <-ctx.Done():
-			return
-		default:
+		}
+		// 同一个 Run 可能已回答过多轮问题。历史 wait 不代表当前仍在等待，
+		// 空读也可能是漏掉了终态通知。这两种情况都按数据库状态决定下一次读法。
+		if !stopped && (sawWait || len(events) == 0) {
+			run, err = h.app.Get(ctx, runID)
+			if err != nil {
+				if ctx.Err() == nil {
+					_ = writeSSEEvent(c, "stream_error", "", []byte(`{"message":"stream temporarily unavailable"}`))
+				}
+				return
+			}
 		}
 	}
 }

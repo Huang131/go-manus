@@ -1,6 +1,8 @@
 package llmcore
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -263,4 +265,33 @@ func repeat(s string, n int) string {
 		out = append(out, s...)
 	}
 	return string(out)
+}
+
+func TestMergeDeltasSparseIndicesAndSignatureFragments(t *testing.T) {
+	got := MergeDeltas("test", []LLMDelta{
+		{ReasoningBlocks: []ReasoningBlock{{Type: "thinking", Index: 0, Thinking: "a", Signature: "one"}}},
+		{ReasoningBlocks: []ReasoningBlock{{Type: "thinking", Index: 0, Thinking: "b", Signature: "two"}}},
+		{ToolCalls: []ToolCallDelta{{Index: 4, ID: "second"}, {Index: 2, ID: "first"}}},
+		{ToolCalls: []ToolCallDelta{{Index: 2, ArgumentsDelta: "{}"}}},
+		{FinishReason: FinishReasonToolCalls},
+	}).Message
+	if len(got.ReasoningBlocks) != 1 || got.ReasoningBlocks[0].Thinking != "ab" || got.ReasoningBlocks[0].Signature != "onetwo" {
+		t.Fatalf("reasoning blocks=%v", got.ReasoningBlocks)
+	}
+	if len(got.ToolCalls) != 2 || got.ToolCalls[0].ID != "first" || got.ToolCalls[0].Function.Arguments != "{}" || got.ToolCalls[1].ID != "second" {
+		t.Fatalf("sparse tools=%v", got.ToolCalls)
+	}
+}
+
+func TestReasoningBlocksStayWithinModelConversation(t *testing.T) {
+	blocks := []ReasoningBlock{{Signature: "test-signature", Data: "test-redacted"}}
+	for _, msg := range []any{Message{ReasoningBlocks: blocks}, LLMDelta{ReasoningBlocks: blocks}} {
+		body, err := json.Marshal(msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(body), "test-signature") || strings.Contains(string(body), "test-redacted") {
+			t.Fatal("model-only blocks should not be included in generic JSON")
+		}
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Huang131/go-manus/api/internal/apperr"
 	"github.com/Huang131/go-manus/api/internal/model"
 	"github.com/Huang131/go-manus/api/internal/repository"
 	"github.com/Huang131/go-manus/api/internal/settings"
@@ -79,6 +80,43 @@ func TestRunRepo_CreateWithInitialMessage_PersistsOneAggregate(t *testing.T) {
 	assert.Equal(t, initial.Attachments, messages[0].Attachments)
 }
 
+func TestRunRepo_ConcurrentCreateAndSessionDeleteCannotLeaveOrphanRun(t *testing.T) {
+	ctx, cancel := NewTestContext()
+	defer cancel()
+	runs := testRunRepository(t)
+	sessions := repository.NewSessionRepository(testDB)
+	for range 5 {
+		id := createSessionForTest(t)
+		t.Cleanup(func() { CleanupSession(t, id) })
+		run := newRunForTest(id, uuid.NewString())
+		start := make(chan struct{})
+		deleted := make(chan error, 1)
+		go func() {
+			<-start
+			deleted <- sessions.Delete(ctx, id)
+		}()
+		close(start)
+		_, inserted, createErr := runs.CreateWithInitialMessage(ctx, run, initialRunMessage(run))
+		deleteErr := <-deleted
+		session, err := sessions.GetByID(ctx, id)
+		require.NoError(t, err)
+		active, err := runs.GetActiveBySessionID(ctx, id)
+		require.NoError(t, err)
+		if inserted {
+			require.NoError(t, createErr)
+			require.ErrorIs(t, deleteErr, repository.ErrActiveRunExists)
+			require.NotNil(t, session)
+			require.NotNil(t, active)
+			require.Equal(t, run.ID, active.ID)
+		} else {
+			require.NoError(t, deleteErr)
+			require.ErrorIs(t, createErr, apperr.NotFound("session not found"))
+			require.Nil(t, session)
+			require.Nil(t, active)
+		}
+	}
+}
+
 func TestRunRepo_ClaimExecutionUsesSingleOwnerAndFence(t *testing.T) {
 	ctx := context.Background()
 	repo := testRunRepository(t)
@@ -112,6 +150,48 @@ func TestRunRepo_ClaimExecutionUsesSingleOwnerAndFence(t *testing.T) {
 	require.NotNil(t, third)
 	assert.Equal(t, "instance-b", third.ExecutionOwner)
 	assert.Greater(t, third.ExecutionFence, first.ExecutionFence)
+}
+
+func TestRunRepo_ConcurrentRecoveryClaimsExpiredRunOnce(t *testing.T) {
+	ctx, cancel := NewTestContext()
+	defer cancel()
+	repo := testRunRepository(t)
+	other := testRunRepository(t).(repository.ExpiredRunRecoveryRepository)
+	id := createSessionForTest(t)
+	t.Cleanup(func() { CleanupSession(t, id) })
+	run := newRunForTest(id, uuid.NewString())
+	_, inserted, err := repo.CreateWithInitialMessage(ctx, run, initialRunMessage(run))
+	require.NoError(t, err)
+	require.True(t, inserted)
+	_, claimed, err := repo.(repository.ExecutionLeaseRepository).ClaimExecution(ctx, run.ID, "previous-owner", 30*time.Second)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	_, err = testDB.Pool.Exec(ctx, `
+        UPDATE runs SET updated_at = NOW() - INTERVAL '1 minute',
+                        execution_lease_until = NOW() - INTERVAL '1 second'
+        WHERE id = $1
+    `, run.ID)
+	require.NoError(t, err)
+
+	// 一个实例启动，另一个实例恰好在做定时回收。
+	var periodic repository.RunRecoveryStats
+	var periodicErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		periodic, periodicErr = other.RecoverExpiredRuns(ctx)
+	}()
+	startup, err := repo.RecoverStaleRuns(ctx)
+	<-done
+	require.NoError(t, err)
+	require.NoError(t, periodicErr)
+	require.Equal(t, 1, startup.Interrupted+periodic.Interrupted)
+	got, err := repo.GetByID(ctx, run.ID)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, model.RunStatusInterrupted, got.Status)
+	require.Empty(t, got.ExecutionOwner)
+	require.Nil(t, got.ExecutionLeaseUntil)
 }
 
 func TestRunRepo_RenewExecutionSignalsCrossInstanceCancellation(t *testing.T) {

@@ -637,3 +637,109 @@ func TestAnthropicClient_UserContentTextOnlyUsesContentText(t *testing.T) {
 		t.Fatalf("纯文本分支应返回 string, got %T: %v", got, got)
 	}
 }
+
+func TestAnthropicThinkingRoundTrip(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		name := "invoke"
+		if stream {
+			name = "stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			var wire map[string]any
+			client := newAnthropicTestClient(t, &wire, http.StatusOK, AnthropicResponse{
+				StopReason: "tool_use",
+				Content: []AnthropicContent{
+					{Type: "thinking", Thinking: "ab", Signature: "sig"},
+					{Type: "redacted_thinking", Data: "opaque"},
+					{Type: "text", Text: "visible"},
+					{Type: "tool_use", ID: "t1", Name: "search", Input: map[string]any{"q": "go"}},
+				},
+			})
+			client.maxTokens = 4096
+			client.temperature = 0.5
+			client.requestPolicy.ReasoningMode = model.ReasoningLow
+			req := &LLMRequest{Messages: []llmcore.Message{{Role: model.RoleUser, ContentText: "query"}}}
+			ctx := context.Background()
+			var resp *llmcore.LLMResponse
+			if stream {
+				transport := client.httpClient.Transport
+				client.httpClient.Transport = roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					raw, err := transport.RoundTrip(r)
+					if err != nil {
+						return nil, err
+					}
+					raw.Body.Close()
+					raw.Body = io.NopCloser(strings.NewReader(`event: content_block_start
+data: {"index":0,"content_block":{"type":"thinking","thinking":""}}
+
+event: content_block_delta
+data: {"index":0,"delta":{"type":"thinking_delta","thinking":"a"}}
+
+event: content_block_delta
+data: {"index":0,"delta":{"type":"thinking_delta","thinking":"b"}}
+
+event: content_block_delta
+data: {"index":0,"delta":{"type":"signature_delta","signature":"sig"}}
+
+event: content_block_start
+data: {"index":1,"content_block":{"type":"redacted_thinking","data":"opaque"}}
+
+event: content_block_delta
+data: {"index":2,"delta":{"type":"text_delta","text":"visible"}}
+
+event: content_block_start
+data: {"index":3,"content_block":{"type":"tool_use","id":"t1","name":"search"}}
+
+event: content_block_delta
+data: {"index":3,"delta":{"type":"input_json_delta","partial_json":"{\"q\":\"go\"}"}}
+
+event: message_delta
+data: {"delta":{"stop_reason":"tool_use"}}
+
+`))
+					return raw, nil
+				})
+				ch, err := client.Stream(ctx, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var deltas []llmcore.LLMDelta
+				for d := range ch {
+					if d.Error != "" {
+						t.Fatal(d.Error)
+					}
+					deltas = append(deltas, d)
+				}
+				resp = llmcore.MergeDeltas("claude-test", deltas)
+				client.httpClient.Transport = transport
+			} else {
+				var err error
+				resp, err = client.Invoke(ctx, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, ok := wire["temperature"]; ok || wire["thinking"] == nil {
+				t.Fatalf("thinking request includes incompatible sampling parameters: %v", wire)
+			}
+			msg := resp.Message
+			if msg.ContentText != "visible" || msg.Reasoning != "ab" || len(msg.ToolCalls) != 1 || msg.ToolCalls[0].ID != "t1" || msg.ToolCalls[0].Function.Arguments != `{"q":"go"}` {
+				t.Fatalf("unexpected assistant message: %+v", msg)
+			}
+			req.Messages = append(req.Messages, msg, llmcore.Message{Role: model.RoleTool, ToolCallID: "t1", ContentText: "ok"})
+			if _, err := client.Invoke(ctx, req); err != nil {
+				t.Fatal(err)
+			}
+			messages := wire["messages"].([]any)
+			blocks := messages[1].(map[string]any)["content"].([]any)
+			if len(blocks) != 4 {
+				t.Fatalf("blocks=%v", blocks)
+			}
+			thinking, redacted := blocks[0].(map[string]any), blocks[1].(map[string]any)
+			if thinking["type"] != "thinking" || thinking["thinking"] != "ab" || thinking["signature"] != "sig" ||
+				redacted["type"] != "redacted_thinking" || redacted["data"] != "opaque" || blocks[3].(map[string]any)["id"] != "t1" {
+				t.Fatalf("follow-up blocks=%v", blocks)
+			}
+		})
+	}
+}

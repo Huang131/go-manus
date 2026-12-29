@@ -129,7 +129,8 @@ type SandboxConfig struct {
 type ServerConfig struct {
 	Host               string   `mapstructure:"host"               validate:"required"`
 	Port               int      `mapstructure:"port"               validate:"required,gt=0,lte=65535"`
-	TrustedProxies     []string `mapstructure:"trusted_proxies"` // 受信反向代理 CIDR/IP，nginx/网关地址
+	TrustedProxies     []string `mapstructure:"trusted_proxies"`      // 受信反向代理 CIDR/IP，nginx/网关地址
+	CORSAllowedOrigins []string `mapstructure:"cors_allowed_origins"` // 允许跨域访问 API 的前端来源
 	ReadTimeoutSec     int      `mapstructure:"read_timeout_sec"   validate:"gte=0"`
 	WriteTimeoutSec    int      `mapstructure:"write_timeout_sec"  validate:"gte=0"`
 	IdleTimeoutSec     int      `mapstructure:"idle_timeout_sec"   validate:"gte=0"`

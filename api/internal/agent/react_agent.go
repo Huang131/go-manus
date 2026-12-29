@@ -47,12 +47,14 @@ func (a *ReActAgent) ExecuteStep(ctx context.Context, plan *model.Plan, step *mo
 
 	// 构建提示词
 	catalog := DefaultPromptCatalog()
-	prompt := catalog.MustText(PromptExecution)
-	prompt = strings.Replace(prompt, "{message}", message.ContentText, 1)
-	prompt = strings.Replace(prompt, "{attachments}", attachments, 1)
-	prompt = strings.Replace(prompt, "{context}", contextSection, 1)
-	prompt = strings.Replace(prompt, "{language}", plan.Language, 1)
-	prompt = strings.Replace(prompt, "{step}", step.Description, 1)
+	// 只扫描原模板，避免把用户输入和附件里的花括号当成占位符。
+	prompt := strings.NewReplacer(
+		"{message}", message.ContentText,
+		"{attachments}", attachments,
+		"{context}", contextSection,
+		"{language}", plan.Language,
+		"{step}", step.Description,
+	).Replace(catalog.MustText(PromptExecution))
 
 	// 步骤 JSON 格式由 execution 提示词约定，通用系统提示负责交互行为。
 	systemPrompt := catalog.MustText(PromptSystem)
@@ -131,10 +133,7 @@ func (a *ReActAgent) Summarize(ctx context.Context) (string, bool, error) {
 	systemPrompt := catalog.MustText(PromptSystem)
 
 	// 构建消息历史：system + 记忆原生消息 + 总结请求
-	messages, err := a.buildConversationMessages(systemPrompt, prompt, nil)
-	if err != nil {
-		return "", false, fmt.Errorf("构建总结上下文失败: %w", err)
-	}
+	messages := a.buildConversationMessages(systemPrompt, prompt)
 
 	// 总结正文以 Markdown 流式展示并原样持久化，不在流完成后再转换格式。
 	request, err := a.prepareLLMRequest(&llm.LLMRequest{

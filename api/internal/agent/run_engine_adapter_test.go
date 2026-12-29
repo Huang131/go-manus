@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -133,14 +132,21 @@ func TestPlannerEngineAdapterWaitingInputBuildsResumableQuestion(t *testing.T) {
 		{Message: llmcore.Message{Role: model.RoleAssistant, ContentText: "{\"message\":\"开始\",\"goal\":\"确认\",\"title\":\"任务\",\"language\":\"zh\",\"steps\":[{\"id\":\"step-1\",\"description\":\"确认\",\"user_question\":\"请确认\"},{\"id\":\"step-2\",\"description\":\"确认后继续\"}]}"}},
 		{Message: llmcore.Message{Role: model.RoleAssistant, ToolCalls: []llmcore.ToolCall{{ID: "call-1", Type: "function", Function: llmcore.ToolCallFunction{Name: "waiting_tool_ask", Arguments: "{}"}}}}},
 	}}}
+	publisher := &adapterEventPublisher{}
 	result, err := adapter.Execute(context.Background(), service.RunExecutionInput{
-		RunID: "run-1", SessionID: "session-1", Settings: adapterSettings(),
+		EventPublisher: publisher,
+		RunID:          "run-1", SessionID: "session-1", Settings: adapterSettings(),
 		Messages: []llmcore.Message{{Role: model.RoleUser, ContentText: "do it"}},
 		Snapshot: model.RunExecutionSnapshot{SnapshotRevision: 0},
 		Tools:    []toolspkg.Tool{waitingOutcomeTool{}},
 	})
 	if err != nil {
 		t.Fatalf("Execute() error = %v", err)
+	}
+	for _, e := range publisher.snapshot() {
+		if e.GetType() == model.EventTypeWait {
+			t.Fatal("wait must be published by the executor only after checkpoint commit")
+		}
 	}
 	if result.Kind != service.RunExecutionWaitingInput || result.Question == nil {
 		t.Fatalf("result = %+v, want waiting question", result)
@@ -236,7 +242,7 @@ func (p *adapterEventPublisher) snapshot() []model.BaseEvent {
 }
 
 func TestPlannerEngineAdapterPublishesFlowEventsWithoutChangingResult(t *testing.T) {
-	publisher := &adapterEventPublisher{err: context.DeadlineExceeded}
+	publisher := &adapterEventPublisher{err: service.ErrRunTracePersistence}
 	adapter := &PlannerEngineAdapter{LLM: &adapterLLM{responses: []*llmcore.LLMResponse{
 		{Message: llmcore.Message{Role: model.RoleAssistant, ContentText: "{\"message\":\"开始\",\"goal\":\"完成\",\"title\":\"任务\",\"language\":\"zh\",\"steps\":[{\"id\":\"step-1\",\"description\":\"执行\"}]}"}},
 		{Message: llmcore.Message{Role: model.RoleAssistant, ContentText: "{\"success\":true,\"result\":\"完成\"}"}},
@@ -256,27 +262,6 @@ func TestPlannerEngineAdapterPublishesFlowEventsWithoutChangingResult(t *testing
 	events := publisher.snapshot()
 	if len(events) == 0 {
 		t.Fatal("event publisher received no flow events")
-	}
-}
-
-func TestPlannerEngineAdapterFailsOnTracePersistenceError(t *testing.T) {
-	publisher := &adapterEventPublisher{err: service.ErrRunTracePersistence}
-	adapter := &PlannerEngineAdapter{LLM: &adapterLLM{responses: []*llmcore.LLMResponse{
-		{Message: llmcore.Message{Role: model.RoleAssistant, ContentText: "{\"message\":\"开始\",\"goal\":\"完成\",\"title\":\"任务\",\"language\":\"zh\",\"steps\":[{\"id\":\"step-1\",\"description\":\"执行\"}]}"}},
-	}}}
-	result, err := adapter.Execute(context.Background(), service.RunExecutionInput{
-		RunID: "run-1", SessionID: "session-1", Settings: adapterSettings(),
-		Messages:       []llmcore.Message{{Role: model.RoleUser, ContentText: "执行"}},
-		EventPublisher: publisher,
-	})
-	if err != nil {
-		t.Fatalf("Execute() error = %v", err)
-	}
-	if result.Kind != service.RunExecutionFailed {
-		t.Fatalf("result kind = %q, want %q", result.Kind, service.RunExecutionFailed)
-	}
-	if !errors.Is(result.Error, service.ErrRunTracePersistence) {
-		t.Fatalf("result error = %v, want trace persistence error", result.Error)
 	}
 }
 

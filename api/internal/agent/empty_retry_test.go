@@ -135,6 +135,21 @@ func TestBaseAgent_InvokeWithEmptyRetry_FirstSuccess(t *testing.T) {
 	}
 }
 
+func TestBaseAgentRetryPreservesIdenticalUserMessage(t *testing.T) {
+	mock := &mockLLM{
+		errs:      []error{errors.New("temporary")},
+		responses: []*llmcore.LLMResponse{nil, {Message: llmcore.Message{ContentText: "最终回答"}}},
+	}
+	agent := NewBaseAgent("test", "session-1", defaultAgentSettings(), mock, nil)
+	if _, err := agent.Invoke(context.Background(), "system", emptyLLMRetryPrompt); err != nil {
+		t.Fatal(err)
+	}
+	got := agent.memory.GetMessages()
+	if len(got) != 2 || got[0].ContentText != emptyLLMRetryPrompt || got[1].ContentText != "最终回答" {
+		t.Fatalf("memory = %#v, want only real conversation messages", got)
+	}
+}
+
 func TestBaseAgent_InvokeWithEmptyRetry_StopsOnCancellation(t *testing.T) {
 	mock := &mockLLM{errs: []error{context.Canceled, context.Canceled, context.Canceled}}
 	agent := NewBaseAgent("test", "session-1", defaultAgentSettings(), mock, nil)
@@ -186,5 +201,31 @@ func TestBaseAgent_InvokeWithEmptyRetryStopsOnNonRecoverableProviderError(t *tes
 	}
 	if attempts != 1 || len(mock.calls) != 1 {
 		t.Fatalf("attempts = %d, calls = %d, want one attempt", attempts, len(mock.calls))
+	}
+}
+
+func TestBaseAgentRetryKeepsOriginalQueryAndToolHistory(t *testing.T) {
+	mock := &mockLLM{responses: []*llmcore.LLMResponse{
+		{Message: llmcore.Message{Role: model.RoleAssistant}},
+		{Message: llmcore.Message{Role: model.RoleAssistant, ToolCalls: []llmcore.ToolCall{{
+			ID: "call-1", Function: llmcore.ToolCallFunction{Name: "unknown", Arguments: "{}"},
+		}}}},
+		{Message: llmcore.Message{Role: model.RoleAssistant, ContentText: "done"}},
+	}}
+	agent := NewBaseAgent("test", "session-1", defaultAgentSettings(), mock, nil)
+	if _, err := agent.Invoke(context.Background(), "system", "original"); err != nil {
+		t.Fatal(err)
+	}
+	if len(mock.calls) != 3 {
+		t.Fatalf("call count = %d", len(mock.calls))
+	}
+	retry := mock.calls[1].Messages
+	if len(retry) != 4 || retry[1].ContentText != "original" || retry[3].ContentText != emptyLLMRetryPrompt {
+		t.Fatalf("retry = %+v", retry)
+	}
+	for _, history := range [][]llmcore.Message{mock.calls[2].Messages[1:], agent.memory.GetMessages()} {
+		if len(history) < 3 || history[0].ContentText != "original" || len(history[1].ToolCalls) != 1 || history[2].ToolCallID != "call-1" {
+			t.Fatalf("retry messages leaked into tool history: %+v", history)
+		}
 	}
 }

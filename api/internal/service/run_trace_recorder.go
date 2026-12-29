@@ -11,7 +11,7 @@ import (
 )
 
 // ErrRunTracePersistence 标识关键回放事件无法持久化。
-// Adapter 据此将 Run 收敛为失败，避免成功状态掩盖不可追溯的执行过程。
+// 这类失败由发布方告警，不改变执行结果。
 var ErrRunTracePersistence = errors.New("run trace persistence failed")
 
 // RunTraceStore 是长期回放事件的最小持久化边界。

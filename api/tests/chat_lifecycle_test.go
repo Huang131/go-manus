@@ -264,6 +264,31 @@ func TestRunEndpoint_SuccessStreamsOrderedEvents(t *testing.T) {
 		run, err := app.RunApplication.Get(context.Background(), runID)
 		return err == nil && run.Status == model.RunStatusSucceeded
 	}, 5*time.Second, 10*time.Millisecond, "Run did not persist the successful terminal state")
+	// 已完成 Run 仍须支持断点续读，读到末尾或流已清理时不能继续阻塞。
+	replay := func(cursor string) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/api/runs/"+runID+"/events", nil)
+		require.NoError(t, err)
+		req.Header.Set("Last-Event-ID", cursor)
+		resp, err := server.Client().Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		return string(body)
+	}
+	tail := parseSSEEvents(t, replay(events[len(events)-2].ID))
+	require.Len(t, tail, 1)
+	require.Equal(t, previousStreamID, tail[0].ID)
+	require.Empty(t, replay(previousStreamID))
+	queue := mq.NewRedisStreamMessageQueue(app.Redis.Client)
+	require.NoError(t, queue.Clear(context.Background(), service.RunEventStreamName(runID)))
+	require.Empty(t, replay(""))
+	require.Contains(t, replay(previousStreamID), "event: event_stream_expired")
+
 }
 
 // TestRunEventsEndpoint_LastEventIDResumesWithoutDuplicatesOrGaps 守护 HTTP SSE 断线续读契约：

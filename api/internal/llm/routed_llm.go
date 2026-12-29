@@ -91,8 +91,12 @@ func (r *RoutedLLM) Invoke(ctx context.Context, req *LLMRequest) (*llmcore.LLMRe
 		if cfg == nil {
 			continue
 		}
+		prepared, err := req.forModel(cfg)
+		if err != nil {
+			return nil, err
+		}
 		start := time.Now()
-		resp, err := r.factory(cfg).Invoke(ctx, req)
+		resp, err := r.factory(cfg).Invoke(ctx, prepared)
 		latency := time.Since(start)
 		attempts++
 		if err == nil {
@@ -150,7 +154,11 @@ func (r *RoutedLLM) Stream(ctx context.Context, req *LLMRequest) (<-chan llmcore
 		if !cfg.Profile.Capabilities.SupportsStreaming && hasCapabilityProfile(cfg) {
 			continue
 		}
-		ch, streamErr := streaming.Stream(ctx, req)
+		prepared, err := req.forModel(cfg)
+		if err != nil {
+			return nil, err
+		}
+		ch, streamErr := streaming.Stream(ctx, prepared)
 		attempts++
 		if streamErr != nil {
 			// 调用方取消/超时：后续候选会在同一 ctx 上立即失败，

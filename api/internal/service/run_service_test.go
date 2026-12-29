@@ -632,3 +632,74 @@ func TestRunServiceGetActiveBySessionIDUsesRunStatus(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, run)
 }
+
+// contestedLeaseStore 模拟读到 running 后，另一个实例在条件更新前提交了取消。
+type contestedLeaseStore struct {
+	*fakeRunStore
+	repository.ExecutionLeaseRepository
+	nextOwner string
+}
+
+func (s *contestedLeaseStore) FinishTerminalWithLease(ctx context.Context, id string, terminal repository.TerminalTransition, final *model.RunMessage, owner string, fence int64) (bool, error) {
+	if terminal.Status != model.RunStatusCancelled {
+		s.run.Status = model.RunStatusCancelling
+		s.run.ExecutionOwner = s.nextOwner
+		return false, nil
+	}
+	if owner != s.run.ExecutionOwner || fence != s.run.ExecutionFence {
+		return false, nil
+	}
+	return s.FinishTerminal(ctx, id, terminal, final)
+}
+
+func (s *contestedLeaseStore) EnterWaitingInputWithLease(context.Context, string, int, model.RunExecutionSnapshot, *model.RunMessage, string, int64) (bool, error) {
+	s.run.Status = model.RunStatusCancelling
+	s.run.ExecutionOwner = s.nextOwner
+	return false, nil
+}
+
+func TestRunServiceDetectsCancellationWithoutOverwritingNewLease(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		nextOwner string
+		want      error
+	}{
+		{"同一租约收到取消", "owner", ErrExecutionCancelRequested},
+		{"其他实例已接管", "other", ErrExecutionLeaseLost},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &contestedLeaseStore{fakeRunStore: newFakeRunStore(), nextOwner: tc.nextOwner}
+			store.run = &model.Run{ID: "run-1", SessionID: "session-1", Status: model.RunStatusRunning, ExecutionOwner: "owner", ExecutionFence: 10}
+			svc := NewRunService(store)
+			ctx := context.Background()
+			success := RunExecutionResult{Kind: RunExecutionSucceeded, Text: "过期结果"}
+			require.ErrorIs(t, svc.FinishWithLease(ctx, store.run.ID, success, "owner", 10), tc.want)
+			// 调用前就已进入 cancelling 时也要得到相同的结果。
+			require.ErrorIs(t, svc.FinishWithLease(ctx, store.run.ID, success, "owner", 10), tc.want)
+			require.ErrorIs(t, svc.FinishWithLease(ctx, store.run.ID, success, "owner", 9), ErrExecutionLeaseLost)
+			require.ErrorIs(t, svc.SaveWaitingInputWithLease(ctx, store.run.ID, model.RunExecutionSnapshot{}, nil, "owner", 10), tc.want)
+			require.Empty(t, store.messages)
+			require.Equal(t, model.RunStatusCancelling, store.run.Status)
+		})
+	}
+}
+
+func TestRunServiceDistinguishesPersistenceFailureAndShutdown(t *testing.T) {
+	for _, tc := range []struct {
+		result RunExecutionResult
+		status model.RunStatus
+		code   string
+	}{
+		{RunExecutionResult{Kind: RunExecutionFailed, Error: ErrRunPersistence}, model.RunStatusFailed, "persistence_failed"},
+		{interruptedResult(model.RunExecutionSnapshot{}), model.RunStatusInterrupted, "executor_shutdown"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			store := newFakeRunStore()
+			store.run = &model.Run{ID: "run-1", SessionID: "session-1", Status: model.RunStatusRunning}
+			require.NoError(t, NewRunService(store).Finish(context.Background(), store.run.ID, tc.result))
+			require.Equal(t, tc.status, store.run.Status)
+			require.Equal(t, tc.code, store.run.ErrorCode)
+			require.Empty(t, store.messages)
+		})
+	}
+}

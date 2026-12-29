@@ -2,7 +2,6 @@ package agent
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -40,20 +39,17 @@ func (a *PlannerEngineAdapter) Execute(ctx context.Context, input service.RunExe
 		return service.RunExecutionResult{Kind: service.RunExecutionFailed, Error: fmt.Errorf("run has no user message")}, nil
 	}
 
-	flowCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	var lastAssistant string
-	var tracePersistenceErr error
-	for event := range flow.Invoke(flowCtx, &TaskInput{Message: *message, AttachmentContexts: input.AttachmentContexts}) {
-		if input.EventPublisher != nil && tracePersistenceErr == nil {
+	for event := range flow.Invoke(ctx, &TaskInput{Message: *message, AttachmentContexts: input.AttachmentContexts}) {
+		// 执行器提交问题和检查点后再发布 wait，避免用户抢先回答。
+		if event == nil || event.GetType() == model.EventTypeWait {
+			continue
+		}
+		if input.EventPublisher != nil {
+			// UI 回放允许缺少过程事件，检查点和终态仍由执行器单独持久化。
 			if err := input.EventPublisher.Publish(ctx, input.RunID, event); err != nil {
-				if errors.Is(err, service.ErrRunTracePersistence) {
-					tracePersistenceErr = err
-					cancel()
-					continue
-				}
-				logger.WarnContext(ctx, "发布 Run 实时事件失败",
-					logger.String("run_id", input.RunID), logger.Err(err))
+				logger.WarnContext(ctx, "发布 Run 事件失败", logger.String("run_id", input.RunID),
+					logger.String("event_type", string(event.GetType())), logger.Err(err))
 			}
 		}
 		if messageEvent, ok := event.(*model.MessageEvent); ok && messageEvent.Role == model.RoleAssistant {
@@ -66,13 +62,6 @@ func (a *PlannerEngineAdapter) Execute(ctx context.Context, input service.RunExe
 		}
 	}
 	plan := flow.GetPlan()
-	if tracePersistenceErr != nil {
-		return service.RunExecutionResult{
-			Kind:     service.RunExecutionFailed,
-			Snapshot: snapshotFromPlan(plan, input.Snapshot),
-			Error:    tracePersistenceErr,
-		}, nil
-	}
 	if ctx.Err() != nil || flow.GetStatus() == FlowStatusCancelled {
 		return service.RunExecutionResult{Kind: service.RunExecutionCancelled, Snapshot: snapshotFromPlan(plan, input.Snapshot)}, nil
 	}

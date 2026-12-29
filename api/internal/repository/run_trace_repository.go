@@ -30,7 +30,7 @@ func NewRunTraceRepository(db *infrastructure.Postgres) RunTraceRepository {
 }
 
 // Append 为同一 Run 分配严格递增的序号后写入追踪事件。
-// 锁定父 Run 行可在尚无 trace 行时仍串行化首条事件，避免 MAX(sequence) 的并发竞态。
+// 事务级咨询锁只串行化同一 Run 的追踪写入，不与续租、取消争用父行的更新锁。
 func (r *postgresRunTraceRepository) Append(ctx context.Context, runID string, event *model.RunTraceEvent) error {
 	if r == nil || r.db == nil || r.db.Pool == nil {
 		return errors.New("run trace repository is not initialized")
@@ -55,12 +55,9 @@ func (r *postgresRunTraceRepository) Append(ctx context.Context, runID string, e
 		}
 	}()
 
-	var lockedRunID string
-	if err := tx.QueryRow(ctx, `SELECT id FROM runs WHERE id = $1 FOR UPDATE`, runID).Scan(&lockedRunID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("run %q not found", runID)
-		}
-		return fmt.Errorf("lock run for trace event: %w", err)
+	// 获取锁和读 MAX 必须是两条语句，让后者在 READ COMMITTED 下看到前一事务提交的序号。
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('run_trace:' || $1::text, 0))`, runID); err != nil {
+		return fmt.Errorf("lock run trace sequence: %w", err)
 	}
 	var sequence int64
 	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(sequence), 0) + 1 FROM run_trace_events WHERE run_id = $1`, runID).Scan(&sequence); err != nil {

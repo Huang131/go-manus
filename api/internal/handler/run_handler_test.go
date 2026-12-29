@@ -25,6 +25,7 @@ type runHandlerAppStub struct {
 	historySessionID string
 	historyLimit     int
 	historyOffset    int
+	runStatus        model.RunStatus
 	modelID          string
 	submittedModelID string
 }
@@ -44,7 +45,11 @@ func (s *runHandlerAppStub) SubmitInput(ctx context.Context, _ string, _ service
 }
 func (s *runHandlerAppStub) Get(_ context.Context, id string) (*model.Run, error) {
 	s.gotID = id
-	return &model.Run{ID: id, Status: model.RunStatusRunning}, nil
+	status := s.runStatus
+	if status == "" {
+		status = model.RunStatusRunning
+	}
+	return &model.Run{ID: id, Status: status}, nil
 }
 func (*runHandlerAppStub) GetActiveBySessionID(context.Context, string) (*model.Run, error) {
 	return nil, nil
@@ -161,6 +166,21 @@ func TestRunHandlerCreateRequiresIdempotencyKey(t *testing.T) {
 	require.Empty(t, app.created.IdempotencyKey)
 }
 
+func TestRunHandlerCreateRejectsOversizedIdempotencyKey(t *testing.T) {
+	app := &runHandlerAppStub{}
+	router := setupRouter()
+	router.POST("/sessions/:id/runs", NewRunHandler(app, nil).Create)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/sessions/session-1/runs", strings.NewReader(`{"message":"分析"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", strings.Repeat("x", service.MaxIdempotencyKeyLength+1))
+	router.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Empty(t, app.created.IdempotencyKey)
+}
+
 func TestRunHandlerEventsPassesLastEventIDAndWritesSSEID(t *testing.T) {
 	app := &runHandlerAppStub{}
 	events := &runHandlerEventsStub{}
@@ -190,6 +210,25 @@ func TestRunHandlerEventsRejectsInvalidLastEventID(t *testing.T) {
 
 	require.Equal(t, http.StatusBadRequest, w.Code)
 	require.NotContains(t, w.Body.String(), "event: stream_error")
+}
+
+func TestRunHandlerEventsReturnsImmediatelyForTerminalRun(t *testing.T) {
+	events := &blockingRunHandlerEventsStub{started: make(chan struct{}), release: make(chan struct{})}
+	app := &runHandlerAppStub{runStatus: model.RunStatusSucceeded}
+	router := setupRouter()
+	router.GET("/runs/:runId/events", NewRunHandler(app, events).Events)
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/runs/run-1/events", nil)
+	router.ServeHTTP(w, req)
+
+	require.Equal(t, http.StatusOK, w.Code)
+	select {
+	case <-events.started:
+		t.Fatal("terminal Run must not start a blocking event read")
+	default:
+	}
+	require.Empty(t, w.Body.String())
 }
 
 func TestRunHandlerEventsReportsExpiredCursor(t *testing.T) {
@@ -301,4 +340,47 @@ func TestRunHandlerListBySessionPassesPagination(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "tool_calling", event["event_type"])
 	require.Equal(t, map[string]interface{}{"tool": "search"}, event["data"])
+}
+
+type waitReplayStub struct {
+	app     *runHandlerAppStub
+	waiting bool
+	reads   int
+}
+
+func (s *waitReplayStub) Read(_ context.Context, _, cursor string) ([]*model.Event, error) {
+	s.reads++
+	if cursor != "" {
+		return []*model.Event{{ID: "3-0", Type: model.EventTypeDone, Data: []byte("{}")}}, nil
+	}
+	if s.waiting {
+		s.app.runStatus = model.RunStatusWaitingInput
+	}
+	return []*model.Event{{ID: "1-0", Type: model.EventTypeWait, Data: []byte("{}")}}, nil
+}
+
+func (s *waitReplayStub) ReadAvailable(_ context.Context, _, cursor string) ([]*model.Event, error) {
+	if cursor == "1-0" {
+		return []*model.Event{{ID: "2-0", Type: model.EventTypeWait, Data: []byte("{}")}}, nil
+	}
+	return nil, nil
+}
+
+func TestRunHandlerRechecksStatusAfterWait(t *testing.T) {
+	for _, waiting := range []bool{false, true} {
+		app := &runHandlerAppStub{}
+		events := &waitReplayStub{app: app, waiting: waiting}
+		router := setupRouter()
+		router.GET("/runs/:runId/events", NewRunHandler(app, events).Events)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/runs/run-1/events", nil))
+		require.Contains(t, w.Body.String(), "id: 1-0\n")
+		if waiting {
+			require.Equal(t, 1, events.reads, "等待时只回放已保留的事件")
+			require.Contains(t, w.Body.String(), "id: 2-0\n")
+			require.NotContains(t, w.Body.String(), "event: done")
+		} else {
+			require.Contains(t, w.Body.String(), "event: done\n", "已回答的历史 wait 不应截断续读")
+		}
+	}
 }

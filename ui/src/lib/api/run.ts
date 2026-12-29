@@ -54,7 +54,6 @@ export const runApi = {
   ): (() => void) => {
     const controller = new AbortController();
     const start = async () => {
-      let parseError = false;
       try {
         const stream = await createSSEStream(`/runs/${runId}/events`, undefined, {
           method: "GET",
@@ -72,17 +71,12 @@ export const runApi = {
               streamId: event.lastEventId || undefined,
             } as SSEEventData);
           },
-          (error) => {
-            if (!controller.signal.aborted && onError) {
-              parseError = true;
-              onError(error);
-            }
-          },
         );
-        if (!controller.signal.aborted && onError && !parseError) onError(new StreamEndError());
+        if (!controller.signal.aborted && onError) onError(new StreamEndError());
       } catch (error) {
-        if (!controller.signal.aborted && onError) {
-          onError(error instanceof Error ? error : new Error("Run 事件流连接失败"));
+        if (!controller.signal.aborted) {
+          controller.abort();
+          onError?.(error instanceof Error ? error : new Error("Run 事件流连接失败"));
         }
       }
     };

@@ -20,7 +20,11 @@ import (
 )
 
 // anthropicProvider 是 ProviderError 的 provider 标识。
-const anthropicProvider = "anthropic"
+const (
+	anthropicProvider                    = "anthropic"
+	anthropicContentTypeRedactedThinking = "redacted_thinking"
+	anthropicDeltaTypeSignatureDelta     = "signature_delta"
+)
 
 // Anthropic API 客户端
 type AnthropicClient struct {
@@ -75,8 +79,10 @@ type AnthropicMessage struct {
 type AnthropicContent struct {
 	Type string `json:"type"`
 	// text / thinking 块
-	Text     string `json:"text,omitempty"`
-	Thinking string `json:"thinking,omitempty"`
+	Text      string `json:"text,omitempty"`
+	Thinking  string `json:"thinking,omitempty"`
+	Signature string `json:"signature,omitempty"`
+	Data      string `json:"data,omitempty"`
 	// tool_use 块
 	ID    string                 `json:"id,omitempty"`
 	Name  string                 `json:"name,omitempty"`
@@ -171,7 +177,7 @@ func (c *AnthropicClient) Invoke(ctx context.Context, req *LLMRequest) (*llmcore
 		System:      systemMessage,
 		Tools:       tools,
 		MaxTokens:   c.effectiveMaxTokens(),
-		Temperature: c.effectiveTemperature(),
+		Temperature: c.requestTemperature(),
 		Thinking:    c.effectiveThinking(),
 	}
 
@@ -248,8 +254,15 @@ func (c *AnthropicClient) Invoke(ctx context.Context, req *LLMRequest) (*llmcore
 		case anthropicContentTypeText:
 			result.Message.ContentText += block.Text
 		case anthropicContentTypeThinking:
-			// 扩展思考块 → Reasoning（不回传给用户，可审计、可随记忆往返）
+			// 签名是 Anthropic 校验 assistant thinking 历史所需，需随工具调用回传。
 			result.Message.Reasoning += block.Thinking
+			result.Message.ReasoningBlocks = append(result.Message.ReasoningBlocks, llmcore.ReasoningBlock{
+				Index: i, Type: block.Type, Thinking: block.Thinking, Signature: block.Signature,
+			})
+		case anthropicContentTypeRedactedThinking:
+			result.Message.ReasoningBlocks = append(result.Message.ReasoningBlocks, llmcore.ReasoningBlock{
+				Index: i, Type: block.Type, Data: block.Data,
+			})
 		case anthropicContentTypeToolUse:
 			result.Message.ToolCalls = append(result.Message.ToolCalls, llmcore.ToolCall{
 				ID:   block.ID,
@@ -260,7 +273,7 @@ func (c *AnthropicClient) Invoke(ctx context.Context, req *LLMRequest) (*llmcore
 				},
 			})
 		default:
-			// redacted_thinking 等未知块：无法还原内容，跳过
+			// 跳过尚未支持的内容块。
 			logger.DebugContext(ctx, "Anthropic 响应包含未处理的内容块", logger.String("type", block.Type))
 		}
 	}
@@ -299,16 +312,19 @@ type anthropicStreamEvent struct {
 	} `json:"error"`
 	Index int      `json:"index"` // 内容块索引（用于 tool_use）
 	Delta struct { // 内容增量
-		Type        string `json:"type"`         // delta 类型
-		Text        string `json:"text"`         // 文本增量
-		Thinking    string `json:"thinking"`     // 思考增量
+		Type        string `json:"type"`     // delta 类型
+		Text        string `json:"text"`     // 文本增量
+		Thinking    string `json:"thinking"` // 思考增量
+		Signature   string `json:"signature"`
 		PartialJSON string `json:"partial_json"` // JSON 参数增量
 		StopReason  string `json:"stop_reason"`  // 终止原因
 	} `json:"delta"`
 	ContentBlock struct { // 内容块元信息（content_block_start）
-		Type string `json:"type"` // 块类型（tool_use / text / thinking）
-		ID   string `json:"id"`   // tool_use 的唯一 ID
-		Name string `json:"name"` // 工具名称
+		Type     string `json:"type"` // 块类型（tool_use / text / thinking）
+		Thinking string `json:"thinking"`
+		Data     string `json:"data"`
+		ID       string `json:"id"`   // tool_use 的唯一 ID
+		Name     string `json:"name"` // 工具名称
 	} `json:"content_block"`
 	Usage *struct { // 使用量（message_delta 事件）
 		InputTokens  int `json:"input_tokens"`
@@ -339,7 +355,7 @@ func (c *AnthropicClient) Stream(ctx context.Context, req *LLMRequest) (<-chan l
 	requestBody, err := sonic.Marshal(AnthropicRequest{
 		Model: c.modelName, Messages: messages, System: systemMessage, Tools: tools,
 		MaxTokens:   c.effectiveMaxTokens(),
-		Temperature: c.effectiveTemperature(),
+		Temperature: c.requestTemperature(),
 		Thinking:    c.effectiveThinking(),
 		Stream:      true,
 	})
@@ -418,6 +434,13 @@ func (c *AnthropicClient) readAnthropicStream(ctx context.Context, body io.ReadC
 			// 记录 prompt token 总量，供 message_delta 组装完整 usage
 			inputTokens = event.Message.Usage.InputTokens
 		case anthropicEventContentBlockStart:
+			if event.ContentBlock.Type == anthropicContentTypeThinking || event.ContentBlock.Type == anthropicContentTypeRedactedThinking {
+				delta.Reasoning = event.ContentBlock.Thinking
+				delta.ReasoningBlocks = []llmcore.ReasoningBlock{{
+					Index: event.Index, Type: event.ContentBlock.Type,
+					Thinking: event.ContentBlock.Thinking, Data: event.ContentBlock.Data,
+				}}
+			}
 			if event.ContentBlock.Type == anthropicContentTypeToolUse {
 				// 工具调用开始：发送 ID 和名称
 				delta.ToolCalls = []llmcore.ToolCallDelta{
@@ -435,6 +458,13 @@ func (c *AnthropicClient) readAnthropicStream(ctx context.Context, body io.ReadC
 				delta.ContentText = event.Delta.Text
 			case anthropicDeltaTypeThinkingDelta:
 				delta.Reasoning = event.Delta.Thinking
+				delta.ReasoningBlocks = []llmcore.ReasoningBlock{{
+					Index: event.Index, Type: anthropicContentTypeThinking, Thinking: event.Delta.Thinking,
+				}}
+			case anthropicDeltaTypeSignatureDelta:
+				delta.ReasoningBlocks = []llmcore.ReasoningBlock{{
+					Index: event.Index, Type: anthropicContentTypeThinking, Signature: event.Delta.Signature,
+				}}
 			case anthropicDeltaTypeInputJSON:
 				delta.ToolCalls = []llmcore.ToolCallDelta{{Index: event.Index, ArgumentsDelta: event.Delta.PartialJSON}}
 			}
@@ -458,7 +488,7 @@ func (c *AnthropicClient) readAnthropicStream(ctx context.Context, body io.ReadC
 		}
 
 		// 跳过无意义增量（如 message_start）
-		if delta.ContentText == "" && delta.Reasoning == "" && len(delta.ToolCalls) == 0 && delta.FinishReason == "" && delta.Usage == nil {
+		if delta.ContentText == "" && delta.Reasoning == "" && len(delta.ReasoningBlocks) == 0 && len(delta.ToolCalls) == 0 && delta.FinishReason == "" && delta.Usage == nil {
 			return true
 		}
 
@@ -502,24 +532,39 @@ func (c *AnthropicClient) toAnthropicMessages(reqMessages []llmcore.Message) ([]
 			continue
 
 		case model.RoleAssistant:
-			if len(msg.ToolCalls) == 0 {
+			if len(msg.ToolCalls) == 0 && len(msg.ReasoningBlocks) == 0 {
 				appendMessage("assistant", msg.ContentText)
 				continue
 			}
-			// assistant + tool_calls → content[]：text 块（可空）+ tool_use 块
-			blocks := make([]AnthropicContent, 0, len(msg.ToolCalls)+1)
+			// 仅回传上游签名过的块。不能用历史的纯文本 reasoning 伪造签名。
+			blocks := make([]any, 0, len(msg.ReasoningBlocks)+len(msg.ToolCalls)+1)
+			for _, reasoning := range msg.ReasoningBlocks {
+				switch reasoning.Type {
+				case anthropicContentTypeThinking:
+					if reasoning.Signature != "" {
+						blocks = append(blocks, map[string]string{
+							"type": reasoning.Type, "thinking": reasoning.Thinking, "signature": reasoning.Signature,
+						})
+					}
+				case anthropicContentTypeRedactedThinking:
+					if reasoning.Data != "" {
+						blocks = append(blocks, AnthropicContent{Type: reasoning.Type, Data: reasoning.Data})
+					}
+				}
+			}
 			if text := textOf(msg); text != "" {
 				blocks = append(blocks, AnthropicContent{Type: llmcore.ContentTypeText, Text: text})
 			}
 			for _, tc := range msg.ToolCalls {
-				blocks = append(blocks, AnthropicContent{
-					Type:  anthropicContentTypeToolUse,
-					ID:    tc.ID,
-					Name:  tc.Function.Name,
-					Input: parseJSONMap(tc.Function.Arguments),
+				// 无参数工具仍需包含 input: {}，避免 omitempty 省略空对象。
+				blocks = append(blocks, map[string]any{
+					"type": anthropicContentTypeToolUse, "id": tc.ID, "name": tc.Function.Name,
+					"input": parseJSONMap(tc.Function.Arguments),
 				})
 			}
-			appendMessage("assistant", blocks)
+			if len(blocks) != 0 {
+				appendMessage("assistant", blocks)
+			}
 
 		case model.RoleTool:
 			appendToolResult(AnthropicContent{
@@ -636,6 +681,14 @@ func (c *AnthropicClient) effectiveMaxTokens() int {
 		return *c.requestPolicy.DefaultMaxTokens
 	}
 	return c.maxTokens
+}
+
+// requestTemperature 在 thinking 模式省略 temperature，避免 Anthropic 拒绝不兼容参数。
+func (c *AnthropicClient) requestTemperature() float64 {
+	if c.effectiveThinking()["type"] == anthropicThinkingTypeEnabled {
+		return 0 // AnthropicRequest.Temperature 带 omitempty。
+	}
+	return c.effectiveTemperature()
 }
 
 // effectiveThinking 构造扩展思考配置。

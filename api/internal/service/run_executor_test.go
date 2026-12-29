@@ -125,6 +125,8 @@ func runStatusForResult(kind RunExecutionKind) model.RunStatus {
 		return model.RunStatusSucceeded
 	case RunExecutionCancelled:
 		return model.RunStatusCancelled
+	case RunExecutionInterrupted:
+		return model.RunStatusInterrupted
 	default:
 		return model.RunStatusFailed
 	}
@@ -318,28 +320,19 @@ type persistenceTimeoutStore struct {
 	executorStoreStub
 	finishCtx     context.Context
 	finishErr     error
-	requestErr    error
-	reconcileErrs []error
+	failureCtxErr error
+	failure       RunExecutionResult
 }
 
-func (s *persistenceTimeoutStore) Finish(ctx context.Context, _ string, _ RunExecutionResult) error {
+func (s *persistenceTimeoutStore) Finish(ctx context.Context, _ string, result RunExecutionResult) error {
+	if result.Kind == RunExecutionFailed {
+		s.failureCtxErr, s.failure = ctx.Err(), result
+		return nil
+	}
 	s.finishCtx = ctx
 	<-ctx.Done()
 	s.finishErr = ctx.Err()
 	return ctx.Err()
-}
-
-func (s *persistenceTimeoutStore) RequestCancel(ctx context.Context, runID string) (*model.Run, error) {
-	s.requestErr = ctx.Err()
-	return s.executorStoreStub.RequestCancel(ctx, runID)
-}
-
-func (s *persistenceTimeoutStore) ReconcileCancelling(ctx context.Context, runID string) (*model.Run, error) {
-	s.reconcileErrs = append(s.reconcileErrs, ctx.Err())
-	if len(s.reconcileErrs) == 1 {
-		return nil, errors.New("run is not cancelling")
-	}
-	return s.executorStoreStub.ReconcileCancelling(ctx, runID)
 }
 
 type executorEngineStub struct {
@@ -746,11 +739,8 @@ func TestRunExecutorUsesFreshContextToReconcilePersistenceTimeout(t *testing.T) 
 	if store.finishCtx == nil || store.finishErr == nil {
 		t.Fatal("terminal persistence did not reach its timeout")
 	}
-	if store.requestErr != nil {
-		t.Fatalf("request cancellation context err = %v, want nil", store.requestErr)
-	}
-	if len(store.reconcileErrs) != 2 || store.reconcileErrs[1] != nil {
-		t.Fatalf("reconciliation context errors = %v, want a fresh active context", store.reconcileErrs)
+	if store.failureCtxErr != nil || !errors.Is(store.failure.Error, ErrRunPersistence) {
+		t.Fatalf("failure context error = %v, result = %+v, want an active context and persistence failure", store.failureCtxErr, store.failure)
 	}
 }
 
@@ -1142,10 +1132,10 @@ func TestRunExecutorReconcilesWaitingPersistenceFailure(t *testing.T) {
 		t.Fatal("Wait() error = nil, want waiting persistence error")
 	}
 
-	if store.status != model.RunStatusCancelled {
-		t.Fatalf("status = %s, want cancelled after waiting persistence failure", store.status)
+	if store.status != model.RunStatusFailed {
+		t.Fatalf("status = %s, want failed after waiting persistence failure", store.status)
 	}
-	if got, want := store.events(), []string{"start", "waiting", "reconcile"}; !reflect.DeepEqual(got, want) {
+	if got, want := store.events(), []string{"start", "waiting", "finish:failed"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("store events = %v, want %v", got, want)
 	}
 }
@@ -1361,11 +1351,191 @@ func TestRunExecutorRemovesControlWhenTerminalPersistenceFails(t *testing.T) {
 	if found {
 		t.Fatal("execution control remains after terminal persistence failure")
 	}
-	if store.status != model.RunStatusCancelled {
-		t.Fatalf("status = %s, want cancelled after persistence failure", store.status)
+	if store.status == model.RunStatusCancelled {
+		t.Fatal("persistent database failure must not be reported as user cancellation")
 	}
 	events := store.events()
-	if !reflect.DeepEqual(events, []string{"start", "finish:succeeded", "reconcile"}) {
+	if !reflect.DeepEqual(events, []string{"start", "finish:succeeded", "finish:failed"}) {
 		t.Fatalf("store events = %v", events)
+	}
+}
+
+func TestRunExecutorShutdownCancelsAndWaitsForActiveRun(t *testing.T) {
+	store := &strictShutdownStore{executorStoreStub: executorStoreStub{status: model.RunStatusRunning}}
+	engine := &executorEngineStub{waitForCancel: true, started: make(chan struct{})}
+	executor := NewRunExecutor(
+		store,
+		&executorToolProviderStub{set: &executorToolSetStub{released: make(chan struct{})}},
+		engine,
+	)
+	if _, err := executor.Start(context.Background(), "run-1", nil); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	select {
+	case <-engine.started:
+	case <-time.After(time.Second):
+		t.Fatal("engine did not start")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := executor.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown() error = %v", err)
+	}
+	if got := store.status; got != model.RunStatusInterrupted {
+		t.Fatalf("run status after Shutdown = %q, want %q", got, model.RunStatusInterrupted)
+	}
+	if _, err := executor.Start(context.Background(), "run-2", nil); err == nil {
+		t.Fatal("Start() after Shutdown should fail")
+	}
+}
+
+// strictShutdownStore 按真实状态机拒绝跳过 cancelling 的取消写入。
+type strictShutdownStore struct {
+	executorStoreStub
+}
+
+func (s *strictShutdownStore) Finish(ctx context.Context, id string, result RunExecutionResult) error {
+	if result.Kind == RunExecutionCancelled && s.status != model.RunStatusCancelling {
+		return errors.New("cancelled requires cancelling")
+	}
+	return s.executorStoreStub.Finish(ctx, id, result)
+}
+
+func TestRunExecutorShutdownDuringToolAcquisitionPersistsInterrupted(t *testing.T) {
+	store := &strictShutdownStore{executorStoreStub: executorStoreStub{status: model.RunStatusRunning}}
+	provider := &blockingToolProvider{set: &executorToolSetStub{released: make(chan struct{})}, started: make(chan struct{}), release: make(chan struct{})}
+	executor := NewRunExecutor(store, provider, &executorEngineStub{})
+	startDone := make(chan error, 1)
+	go func() {
+		handle, err := executor.Start(context.Background(), "run-1", nil)
+		if err == nil {
+			err = handle.Wait(context.Background())
+		}
+		startDone <- err
+	}()
+	<-provider.started
+	shutdownDone := make(chan error, 1)
+	go func() { shutdownDone <- executor.Shutdown(context.Background()) }()
+	for {
+		executor.mu.Lock()
+		closed := executor.closed
+		executor.mu.Unlock()
+		if closed {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(provider.release)
+	if err := <-startDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-shutdownDone; err != nil {
+		t.Fatal(err)
+	}
+	if store.status != model.RunStatusInterrupted {
+		t.Fatalf("shutdown during acquisition status = %s, want interrupted", store.status)
+	}
+}
+
+type timeoutRenewStore struct {
+	executorLeaseStoreStub
+	remaining chan time.Duration
+}
+
+func (s *timeoutRenewStore) RenewExecution(ctx context.Context, _, _ string, _ int64, _ time.Duration) (bool, error) {
+	deadline, _ := ctx.Deadline()
+	s.remaining <- time.Until(deadline)
+	<-ctx.Done()
+	return false, ctx.Err()
+}
+
+func TestRunExecutorRenewalTimeoutFitsBeforeLeaseExpiry(t *testing.T) {
+	store := &timeoutRenewStore{remaining: make(chan time.Duration, 1)}
+	executor := NewRunExecutor(store, &executorToolProviderStub{set: &executorToolSetStub{released: make(chan struct{})}}, &executorEngineStub{waitForCancel: true})
+	executor.leaseTTL = 90 * time.Millisecond
+	executor.persistenceTimeout = time.Second
+	handle, err := executor.Start(context.Background(), "run-1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remaining := <-store.remaining
+	if remaining <= 0 || remaining > executor.leaseTTL/3 {
+		t.Fatalf("renewal deadline remaining = %s, want at most %s", remaining, executor.leaseTTL/3)
+	}
+	if err := handle.Wait(context.Background()); !errors.Is(err, ErrExecutionLeaseLost) {
+		t.Fatalf("lease timeout error = %v", err)
+	}
+}
+
+// checkpointPublisher 在与存储相同的日志中记录事件，验证前端收到 wait 时问题已经提交。
+type checkpointPublisher struct{ store *executorStoreStub }
+
+func (p checkpointPublisher) Publish(_ context.Context, _ string, event model.BaseEvent) error {
+	p.store.record("publish:" + string(event.GetType()))
+	return nil
+}
+
+func TestRunExecutorPublishesWaitOnlyAfterCheckpointCommit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want []string
+	}{
+		{"提交成功", nil, []string{"start", "waiting", "publish:wait"}},
+		{"写入失败", errors.New("write failure"), []string{"start", "waiting", "finish:failed"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &executorStoreStub{waitingErr: tc.err}
+			engine := &executorEngineStub{result: RunExecutionResult{Kind: RunExecutionWaitingInput, Question: &model.RunMessage{ID: "question"}}}
+			executor := NewRunExecutorWithEventPublisher(store, &executorToolProviderStub{set: &executorToolSetStub{released: make(chan struct{})}}, engine, checkpointPublisher{store})
+			handle, err := executor.Start(context.Background(), "run-1", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := handle.Wait(context.Background()); !errors.Is(err, tc.err) {
+				t.Fatalf("Wait() error = %v, want %v", err, tc.err)
+			}
+			if got := store.events(); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("events = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+type cancelledDuringFinishStore struct{ executorLeaseStoreStub }
+
+func (s *cancelledDuringFinishStore) FinishWithLease(ctx context.Context, runID string, result RunExecutionResult, owner string, fence int64) error {
+	if result.Kind == RunExecutionSucceeded {
+		return ErrExecutionCancelRequested
+	}
+	return s.executorLeaseStoreStub.FinishWithLease(ctx, runID, result, owner, fence)
+}
+
+func TestRunExecutorConvergesRemoteCancelWithOriginalFence(t *testing.T) {
+	store := &cancelledDuringFinishStore{}
+	engine := &executorEngineStub{result: RunExecutionResult{Kind: RunExecutionSucceeded, Text: "过期结果"}}
+	executor := NewRunExecutor(store, &executorToolProviderStub{set: &executorToolSetStub{released: make(chan struct{})}}, engine)
+	handle, err := executor.Start(context.Background(), "run-1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitExecutorDone(t, handle)
+	if store.status != model.RunStatusCancelled || store.finishedOwner != executor.ownerID || store.finishedFence != store.claimFence {
+		t.Fatalf("status = %s, owner = %s, fence = %d", store.status, store.finishedOwner, store.finishedFence)
+	}
+	if got := store.events(); !reflect.DeepEqual(got, []string{"finish:cancelled"}) {
+		t.Fatalf("events = %v", got)
+	}
+}
+
+func TestRunExecutorFencesToolAcquisitionFailure(t *testing.T) {
+	store := &executorLeaseStoreStub{}
+	acquireErr := errors.New("tool provider unavailable")
+	executor := NewRunExecutor(store, &executorToolProviderStub{err: acquireErr}, &executorEngineStub{})
+	if _, err := executor.Start(context.Background(), "run-1", nil); !errors.Is(err, acquireErr) {
+		t.Fatalf("Start() error = %v, want %v", err, acquireErr)
+	}
+	if got := store.events(); !reflect.DeepEqual(got, []string{"finish:failed"}) || store.finishedOwner != executor.ownerID || store.finishedFence != store.claimFence {
+		t.Fatalf("events = %v, owner = %s, fence = %d", got, store.finishedOwner, store.finishedFence)
 	}
 }
