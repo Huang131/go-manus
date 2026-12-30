@@ -19,6 +19,11 @@ type AgentSettings struct {
 	MaxIterations    int `json:"max_iterations"`
 	MaxRetries       int `json:"max_retries"`
 	MaxSearchResults int `json:"max_search_results"`
+	// Run 级预算跨 waiting_input 恢复累计，零值使用服务默认值。
+	MaxRunLLMCalls        int `json:"max_run_llm_calls,omitempty"`
+	MaxRunToolCalls       int `json:"max_run_tool_calls,omitempty"`
+	MaxRunTokens          int `json:"max_run_tokens,omitempty"`
+	MaxRunDurationSeconds int `json:"max_run_duration_seconds,omitempty"`
 }
 
 // DefaultAgentSettings 返回配置不存在时使用的显式默认值。

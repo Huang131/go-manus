@@ -16,7 +16,8 @@ import (
 // PlannerEngineAdapter 将现有 PlannerReActFlow 适配为 RunExecutor 的 Engine 边界。
 // 它只负责事件收集和领域结果转换，不直接写 Repository、Session 或 Redis。
 type PlannerEngineAdapter struct {
-	LLM llm.LLM
+	LLM            llm.LLM
+	ToolOperations ToolOperationLedger
 }
 
 // Execute 启动一次 Flow，并把最终计划、等待问题或终态消息转换为 Run 结果。
@@ -25,6 +26,9 @@ func (a *PlannerEngineAdapter) Execute(ctx context.Context, input service.RunExe
 		return service.RunExecutionResult{Kind: service.RunExecutionFailed, Error: fmt.Errorf("planner engine LLM is nil")}, nil
 	}
 	flow := NewPlannerReActFlow(input.SessionID, input.Settings, a.LLM, input.Tools)
+	flow.SetToolOperationLedger(a.ToolOperations, input.RunID, input.ExecutionOwner, input.ExecutionFence)
+	budget := newExecutionBudget(input.Snapshot, input.Settings)
+	flow.setExecutionBudget(budget)
 	if input.Snapshot.WaitingCheckpoint != nil {
 		plan, err := planFromSnapshot(input.Snapshot)
 		if err != nil {
@@ -62,28 +66,36 @@ func (a *PlannerEngineAdapter) Execute(ctx context.Context, input service.RunExe
 		}
 	}
 	plan := flow.GetPlan()
+	withBudget := func(result service.RunExecutionResult, errs ...error) (service.RunExecutionResult, error) {
+		result.Snapshot.Budget = flow.BudgetSnapshot()
+		if len(errs) > 0 {
+			return result, errs[0]
+		}
+		return result, nil
+	}
 	if ctx.Err() != nil || flow.GetStatus() == FlowStatusCancelled {
-		return service.RunExecutionResult{Kind: service.RunExecutionCancelled, Snapshot: snapshotFromPlan(plan, input.Snapshot)}, nil
+		return withBudget(service.RunExecutionResult{Kind: service.RunExecutionCancelled, Snapshot: snapshotFromPlan(plan, input.Snapshot)})
 	}
 	if flow.GetStatus() == FlowStatusFailed {
-		return service.RunExecutionResult{
+		return withBudget(service.RunExecutionResult{
 			Kind:     service.RunExecutionFailed,
 			Snapshot: snapshotFromPlan(plan, input.Snapshot),
 			Text:     lastAssistant,
 			Error:    flow.Failure(),
-		}, nil
+		})
 	}
 	if plan == nil {
-		return service.RunExecutionResult{Kind: service.RunExecutionFailed, Error: fmt.Errorf("planner returned no plan")}, nil
+		return withBudget(service.RunExecutionResult{Kind: service.RunExecutionFailed, Error: fmt.Errorf("planner returned no plan")})
 	}
 	if flow.GetStatus() == FlowStatusWaiting {
-		return waitingResult(plan, input)
+		result, err := waitingResult(plan, input)
+		return withBudget(result, err)
 	}
-	return service.RunExecutionResult{
+	return withBudget(service.RunExecutionResult{
 		Kind:     service.RunExecutionSucceeded,
 		Snapshot: snapshotFromPlan(plan, input.Snapshot),
 		Text:     lastAssistant,
-	}, nil
+	})
 }
 
 func lastUserMessage(messages []llmcore.Message) *llmcore.Message {

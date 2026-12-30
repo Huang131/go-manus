@@ -813,7 +813,7 @@ func (a *App) initRunExecution(clients *externalClients) error {
 	a.RunExecutor = service.NewRunExecutorWithEventPublisher(
 		a.RunService,
 		service.AgentToolProviderAdapter{Provider: a.AgentService},
-		&agent.PlannerEngineAdapter{LLM: clients.llm},
+		&agent.PlannerEngineAdapter{LLM: clients.llm, ToolOperations: repository.NewToolOperationRepository(a.Postgres)},
 		publisher,
 	)
 	a.RunExecutor.SetAttachmentReader(service.AttachmentReaderAdapter{Service: a.FileService})

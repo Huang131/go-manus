@@ -180,7 +180,14 @@ function appendMessages(
 function appendTraceEvent(events: SSEEventData[], traceEvent: RunTraceEvent): void {
   const data = parseTraceData(traceEvent.data)
   if (data === undefined) return
-  events.push({ type: traceEvent.event_type, data: normalizeTraceData(traceEvent.event_type, data) } as SSEEventData)
+  events.push({
+    type: traceEvent.event_type,
+    data: {
+      ...normalizeTraceData(traceEvent.event_type, data),
+      run_id: traceEvent.run_id,
+      trace_sequence: traceEvent.sequence,
+    },
+  } as SSEEventData)
 }
 
 function normalizeTraceData(eventType: RunTraceEvent['event_type'], data: Record<string, unknown>): Record<string, unknown> {

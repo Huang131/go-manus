@@ -7,8 +7,8 @@ import { runApi } from '@/lib/api/run'
 import { StreamEndError } from '@/lib/api/fetch'
 import { normalizeEvent } from '@/lib/session-events'
 import { historyToEvents } from '@/lib/history-events'
-import { appendUniqueEvent, isRunEndEvent, prepareRunSend, reconnectDelay, recoverRunStream, type PendingSend } from '@/lib/run-stream-recovery'
-import type { Run, SessionDetail, SSEEventData, SessionFile } from '@/lib/api/types'
+import { appendUniqueEvent, isActiveRun, isRunEndEvent, modelRejected, prepareRunSend, reconnectDelay, recoverRunStream, type PendingSend } from '@/lib/run-stream-recovery'
+import type { Run, RunHistoryPage, SessionDetail, SSEEventData, SessionFile } from '@/lib/api/types'
 
 export type UseSessionDetailResult = {
   session: SessionDetail | null
@@ -20,9 +20,18 @@ export type UseSessionDetailResult = {
   refreshFiles: () => Promise<void>
   sendMessage: (message: string, attachmentIds: string[], modelId?: string) => Promise<void>
   streaming: boolean
-  lastSendError: Error | null
+  hasOlder: boolean
+  loadingOlder: boolean
+  loadOlder: () => Promise<void>
+  canCancel: boolean
   streamingText: { messageId: string; text: string } | null
-  cancelRun: () => Promise<void>
+  cancelRun: () => Promise<Run | null>
+}
+
+// 历史接口按时间倒序分页，新 Run 插入可能造成前后页重叠。
+function mergeHistory(latest: RunHistoryPage, older: RunHistoryPage): RunHistoryPage {
+  const known = new Set(latest.items.map(item => item.run.id))
+  return { ...latest, items: [...latest.items, ...older.items.filter(item => !known.has(item.run.id))] }
 }
 
 /**
@@ -34,9 +43,10 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
   const [events, setEvents] = useState<SSEEventData[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<Error | null>(null)
-  // 仅由"发送消息"链路产生的错误（HTTP/SSE），用于驱动"切换 Auto 重试"横幅；
-  // 与 refresh 等其他来源的 error 区分开。
-  const [lastSendError, setLastSendError] = useState<Error | null>(null)
+  const [canCancel, setCanCancel] = useState(false)
+  const [hasOlder, setHasOlder] = useState(false)
+  const [loadingOlder, setLoadingOlder] = useState(false)
+  const historyRef = useRef<RunHistoryPage | null>(null)
   // 空流重连定时器：卸载/切会话时必须清除，否则产生孤儿 SSE 连接
   const runStreamTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   // 流式中的 assistant 增量文本（独立于 events，避免每 token 触发 timeline 全量重算）
@@ -63,6 +73,7 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
   }, [])
 
   const applyRun = useCallback((run: Run | null) => {
+    setCanCancel(run?.status === 'pending' || run?.status === 'running')
     if (!run) {
       activeRunIdRef.current = null
       waitingMessageIdRef.current = null
@@ -157,12 +168,17 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
       ])
       if (!isCurrent()) return null
       const fileList = normalizeFileList(fileListRaw)
-      const historyEvents = historyToEvents(history, fileList)
+      // 刷新只更新第一页，保留已展开的旧页。翻页和首屏的请求可能重叠，按 Run ID 合并。
+      const loaded = historyRef.current
+      const retained = loaded && loaded.items.length > history.limit
+        ? mergeHistory(history, loaded) : history
+      historyRef.current = retained
+      setHasOlder(retained.items.length < retained.total)
+      const historyEvents = historyToEvents(retained, fileList)
       // 响应丢失时，持久化历史中的同一幂等键也能确认本次发送已成功。
       const pendingKey = pendingSendRef.current?.key
       if (pendingKey && history.items.some(({ messages }) => messages.some((m) => m.idempotency_key === pendingKey))) {
         pendingSendRef.current = null
-        setLastSendError(null)
       }
       setFiles(fileList)
       setEvents(historyEvents)
@@ -180,6 +196,28 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
       if (sessionGenerationRef.current === generation) setLoading(false)
     }
   }, [sessionId, normalizeFileList, applyRun, runToSessionStatus])
+
+  // 只前插更早的任务，保留翻页过程中刚收到的实时消息和续读游标。
+  const loadOlder = useCallback(async () => {
+    const history = historyRef.current
+    if (!sessionId || !history || loadingOlder || history.items.length >= history.total) return
+    const generation = sessionGenerationRef.current
+    setLoadingOlder(true)
+    try {
+      const page = await runApi.listBySession(sessionId, history.limit, history.items.length)
+      if (historyRef.current !== history || generation !== sessionGenerationRef.current) return
+      const merged = mergeHistory(history, page)
+      const added = merged.items.slice(history.items.length)
+      historyRef.current = merged
+      setHasOlder(added.length > 0 && merged.items.length < merged.total)
+      const olderEvents = historyToEvents({ ...page, items: added }, files)
+      setEvents(current => [...olderEvents, ...current])
+    } catch (e) {
+      if (generation === sessionGenerationRef.current) toast.error(e instanceof Error ? e.message : '读取历史失败')
+    } finally {
+      if (generation === sessionGenerationRef.current) setLoadingOlder(false)
+    }
+  }, [sessionId, files, loadingOlder])
 
   const startRunStream = useCallback(function connect(runId: string) {
     if (!sessionId || !runId || activeRunIdRef.current !== runId) return
@@ -261,10 +299,14 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
     )
   }, [sessionId, appendEvent, applyRun, loadSession, routeStreamingDelta])
 
-  // 页面手动刷新在这里展示错误，发送和断流恢复则需要收到失败信号。
+  // 首次加载和手动重试共用订阅逻辑，迟到的旧请求由 loadSession 丢弃。
   const refresh = useCallback(async () => {
-    try { await loadSession() } catch { /* loadSession 已记录页面错误。 */ }
-  }, [loadSession])
+    stopRunStream()
+    try {
+      const run = await loadSession()
+      if (run && isActiveRun(run)) startRunStream(run.id)
+    } catch { /* loadSession 已记录页面错误。 */ }
+  }, [loadSession, startRunStream, stopRunStream])
 
   const refreshFiles = useCallback(async () => {
     if (!sessionId) return
@@ -279,14 +321,19 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
   }, [sessionId, normalizeFileList])
 
   useEffect(() => {
-    const generation = ++sessionGenerationRef.current
+    sessionGenerationRef.current += 1
     // 切会话：清理上一会话的消息流与状态，避免事件串台、游标串用
     stopRunStream()
     activeRunIdRef.current = null
     waitingMessageIdRef.current = null
     pendingSendRef.current = null
     setEvents([])
-    setLastSendError(null)
+    historyRef.current = null
+    setHasOlder(false)
+    setLoadingOlder(false)
+    setCanCancel(false)
+    setSession(null)
+    setStreaming(false)
     setStreamingText(null)
     streamingDeltaIdsRef.current.clear()
     lastEventIdRef.current = ''
@@ -300,16 +347,12 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
       return
     }
     setLoading(true)
-    refresh().then(() => {
-      if (sessionGenerationRef.current === generation && activeRunIdRef.current) {
-        startRunStream(activeRunIdRef.current)
-      }
-    })
+    void refresh()
     return () => {
       sessionGenerationRef.current += 1
       stopRunStream()
     }
-  }, [sessionId, refresh, startRunStream, stopRunStream])
+  }, [sessionId, refresh, stopRunStream])
 
   // 组件卸载时清理消息流与重连定时器
   useEffect(() => {
@@ -324,7 +367,7 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
       const generation = sessionGenerationRef.current
       stopRunStream()
       setStreaming(true)
-      setLastSendError(null)
+      setCanCancel(false)
 
       const previousStatus = session?.status || 'completed'
       const previousRunId = activeRunIdRef.current
@@ -332,8 +375,8 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
       setSession((prev) => prev ? { ...prev, status: 'running' } : null)
       let acceptedRun: Run
       try {
-        const fingerprint = JSON.stringify({ sessionId, message, attachmentIds, modelId: modelId || '' })
-        const pending = prepareRunSend(pendingSendRef.current, fingerprint, previousRunId, previousWaitingMessageId)
+        const fingerprint = JSON.stringify({ sessionId, message, attachmentIds })
+        const pending = prepareRunSend(pendingSendRef.current, fingerprint, previousRunId, previousWaitingMessageId, modelId)
         pendingSendRef.current = pending
         if (!pending.runId || !pending.replyToMessageId) {
           lastEventIdRef.current = null
@@ -350,7 +393,7 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
         waitingMessageIdRef.current = previousWaitingMessageId
         setSession((prev) => prev ? { ...prev, status: previousStatus } : prev)
         setError(sendErr)
-        setLastSendError(sendErr)
+        if (modelRejected(sendErr)) pendingSendRef.current = null
         setStreaming(previousStatus === 'running')
         if (previousRunId) startRunStream(previousRunId)
         throw sendErr
@@ -374,12 +417,13 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
 
   const cancelRun = useCallback(async () => {
     const runId = activeRunIdRef.current
-    if (!runId) return
+    if (!runId || !canCancel) return null
     const generation = sessionGenerationRef.current
     const run = await runApi.cancel(runId)
-    if (sessionGenerationRef.current !== generation || activeRunIdRef.current !== runId) return
+    if (sessionGenerationRef.current !== generation || activeRunIdRef.current !== runId) return null
     applyRun(run)
-  }, [applyRun])
+    return run
+  }, [applyRun, canCancel])
 
   return {
     session,
@@ -391,7 +435,10 @@ export function useSessionDetail(sessionId: string | null): UseSessionDetailResu
     refreshFiles,
     sendMessage,
     streaming,
-    lastSendError,
+    hasOlder,
+    loadOlder,
+    loadingOlder,
+    canCancel,
     streamingText,
     cancelRun,
   }

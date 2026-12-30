@@ -149,7 +149,7 @@ export const ChatInput = forwardRef<ChatInputRef, ChatInputProps>(
 
     const handleSend = async () => {
       // 快捷键不会经过发送按钮的 disabled 属性，运行中必须在这里再次拦截。
-      if (sending || disabled || isRunning) return
+      if (uploading || sending || disabled || isRunning) return
       const trimmedMessage = inputValue.trim()
       
       // 验证消息不为空
@@ -220,7 +220,7 @@ export const ChatInput = forwardRef<ChatInputRef, ChatInputProps>(
                       size="icon-xs"
                       className="cursor-pointer"
                       onClick={() => handleRemoveFile(file.id)}
-                      disabled={uploading}
+                      disabled={uploading || sending}
                     >
                       <XCircle/>
                     </Button>
@@ -255,13 +255,13 @@ export const ChatInput = forwardRef<ChatInputRef, ChatInputProps>(
             multiple
             className="hidden"
             onChange={handleFileSelect}
-            disabled={uploading}
+            disabled={uploading || sending}
           />
           <Button
             variant="outline"
             className="rounded-full w-8 h-8 cursor-pointer flex-shrink-0"
             onClick={handleUploadClick}
-            disabled={uploading}
+            disabled={uploading || sending}
           >
             {uploading ? (
               <Loader2 className="size-4 animate-spin"/>
@@ -303,7 +303,7 @@ export const ChatInput = forwardRef<ChatInputRef, ChatInputProps>(
               variant="outline"
               className="rounded-full w-8 h-8 cursor-pointer"
               onClick={handleSend}
-              disabled={sending || disabled || !inputValue.trim()}
+              disabled={uploading || sending || disabled || !inputValue.trim()}
             >
               {sending ? (
                 <Loader2 className="size-4 animate-spin"/>

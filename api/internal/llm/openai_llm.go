@@ -429,15 +429,18 @@ func (c *OpenAIClient) Stream(ctx context.Context, req *LLMRequest) (<-chan llmc
 
 	deltas := make(chan llmcore.LLMDelta)
 	// cancel 由 reader goroutine 结束时释放（含整体截止定时器）。
-	go c.readOpenAIStream(streamCtx, resp.Body, deltas, cancelStream)
+	go c.readOpenAIStream(ctx, streamCtx, resp.Body, deltas, cancelStream)
 	return deltas, nil
 }
 
-func (c *OpenAIClient) readOpenAIStream(ctx context.Context, body io.ReadCloser, deltas chan<- llmcore.LLMDelta, cancel context.CancelFunc) {
+func (c *OpenAIClient) readOpenAIStream(parent, ctx context.Context, body io.ReadCloser, deltas chan<- llmcore.LLMDelta, cancel context.CancelFunc) {
 	defer cancel()
 	defer close(deltas)
 	defer body.Close()
 
+	// 记录模型返回的结束原因。网关可能在正文后直接关闭 HTTP 响应。
+	finished := false
+	var decodeErr error
 	err := sse.ParseWithContext(ctx, body, sse.DefaultConfig, func(ctx context.Context, frame sse.Frame) bool {
 		// 空 data 帧跳过
 		if len(frame.Data) == 0 {
@@ -451,7 +454,7 @@ func (c *OpenAIClient) readOpenAIStream(ctx context.Context, body io.ReadCloser,
 
 		var chunk openAIStreamChunk
 		if err := sonic.Unmarshal(frame.Data, &chunk); err != nil {
-			sendStreamDelta(ctx, deltas, llmcore.LLMDelta{Error: fmt.Sprintf("decode stream chunk: %v", err)})
+			decodeErr = fmt.Errorf("decode stream chunk: %w", err)
 			return false
 		}
 
@@ -471,6 +474,7 @@ func (c *OpenAIClient) readOpenAIStream(ctx context.Context, body io.ReadCloser,
 		}
 
 		for _, choice := range chunk.Choices {
+			finished = finished || choice.FinishReason != ""
 			reasoning := choice.Delta.ReasoningContent
 			if reasoning == "" {
 				reasoning = choice.Delta.Reasoning
@@ -500,10 +504,7 @@ func (c *OpenAIClient) readOpenAIStream(ctx context.Context, body io.ReadCloser,
 		return true
 	})
 
-	// context 已取消时下游早已收不到错误，静默退出即可，其余错误才上报。
-	if err != nil && !errors.Is(err, context.Canceled) {
-		sendStreamDelta(ctx, deltas, llmcore.LLMDelta{Error: fmt.Sprintf("read stream: %v", err)})
-	}
+	reportStreamFailure(parent, ctx, deltas, finished, errors.Join(decodeErr, err))
 }
 
 func sendStreamDelta(ctx context.Context, deltas chan<- llmcore.LLMDelta, delta llmcore.LLMDelta) bool {

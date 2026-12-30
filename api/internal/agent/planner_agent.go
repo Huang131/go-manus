@@ -72,14 +72,11 @@ func (a *PlannerAgent) CreatePlan(ctx context.Context, input *TaskInput) (*model
 
 	// 解析响应（使用 JSON 修复解析器）
 	var result struct {
-		Message  string `json:"message"`
-		Goal     string `json:"goal"`
-		Title    string `json:"title"`
-		Language string `json:"language"`
-		Steps    []struct {
-			ID          string `json:"id"`
-			Description string `json:"description"`
-		} `json:"steps"`
+		Message  string        `json:"message"`
+		Goal     string        `json:"goal"`
+		Title    string        `json:"title"`
+		Language string        `json:"language"`
+		Steps    []plannedStep `json:"steps"`
 	}
 
 	if err := a.jsonParser.Parse(resp.Message.ContentText, &result); err != nil {
@@ -100,24 +97,11 @@ func (a *PlannerAgent) CreatePlan(ctx context.Context, input *TaskInput) (*model
 		return nil, reply, fmt.Errorf("解析计划失败: %w", err)
 	}
 
-	// 构建 Plan
-	plan := &model.Plan{
-		Title:    result.Title,
-		Goal:     result.Goal,
-		Language: result.Language,
-		Message:  result.Message,
-		Status:   model.ExecutionStatusPending,
-		Steps:    make([]model.PlanStep, 0, len(result.Steps)),
+	steps, err := mergePlannedSteps(nil, result.Steps)
+	if err != nil {
+		return nil, "", err
 	}
-
-	for _, step := range result.Steps {
-		plan.Steps = append(plan.Steps, model.PlanStep{
-			ID:          step.ID,
-			Description: step.Description,
-			Status:      model.ExecutionStatusPending,
-			Success:     false,
-		})
-	}
+	plan := &model.Plan{Title: result.Title, Goal: result.Goal, Language: result.Language, Message: result.Message, Status: model.ExecutionStatusPending, Steps: steps}
 
 	// 添加到记忆
 	_ = a.AddMemory(ctx, *message)
@@ -163,42 +147,52 @@ func (a *PlannerAgent) UpdatePlan(ctx context.Context, plan *model.Plan, complet
 
 	// 解析响应（使用 JSON 修复解析器）
 	var result struct {
-		Steps []struct {
-			ID          string `json:"id"`
-			Description string `json:"description"`
-		} `json:"steps"`
+		Steps []plannedStep `json:"steps"`
 	}
 
 	if err := a.jsonParser.Parse(resp.Message.ContentText, &result); err != nil {
 		return nil, fmt.Errorf("解析更新计划失败: %w", err)
 	}
 
-	// 找到第一个未完成的步骤索引
-	firstPendingIndex := -1
-	for i, step := range plan.Steps {
-		if !step.Done() {
-			firstPendingIndex = i
-			break
-		}
+	// 模型返回全部剩余步骤。显式空数组表示结束，不能把字段缺失当作完成。
+	if result.Steps == nil {
+		return nil, fmt.Errorf("更新计划缺少 steps 数组")
 	}
-
-	// 更新计划
-	if firstPendingIndex >= 0 {
-		// 保留已完成和当前步骤，添加新步骤
-		newSteps := make([]model.PlanStep, 0, len(result.Steps)+firstPendingIndex+1)
-		newSteps = append(newSteps, plan.Steps[:firstPendingIndex+1]...)
-
-		for _, step := range result.Steps {
-			newSteps = append(newSteps, model.PlanStep{
-				ID:          step.ID,
-				Description: step.Description,
-				Status:      model.ExecutionStatusPending,
-				Success:     false,
-			})
-		}
-
-		plan.Steps = newSteps
+	done := 0
+	for done < len(plan.Steps) && plan.Steps[done].Done() {
+		done++
 	}
-
+	steps, err := mergePlannedSteps(plan.Steps[:done], result.Steps)
+	if err != nil {
+		return nil, err
+	}
+	plan.Steps = steps
 	return plan, nil
+}
+
+type plannedStep struct {
+	ID          string `json:"id"`
+	Description string `json:"description"`
+}
+
+// mergePlannedSteps 在独立切片中检验新计划，失败时保持原计划不变。
+func mergePlannedSteps(done []model.PlanStep, remaining []plannedStep) ([]model.PlanStep, error) {
+	steps := make([]model.PlanStep, len(done), len(done)+len(remaining))
+	copy(steps, done)
+	ids := make(map[string]bool, cap(steps))
+	for _, s := range done {
+		ids[strings.TrimSpace(s.ID)] = true
+	}
+	for _, s := range remaining {
+		id, desc := strings.TrimSpace(s.ID), strings.TrimSpace(s.Description)
+		if id == "" || desc == "" {
+			return nil, fmt.Errorf("步骤 ID 和描述不能为空")
+		}
+		if ids[id] {
+			return nil, fmt.Errorf("重复的步骤 ID %q", id)
+		}
+		ids[id] = true
+		steps = append(steps, model.PlanStep{ID: id, Description: desc, Status: model.ExecutionStatusPending})
+	}
+	return steps, nil
 }

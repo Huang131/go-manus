@@ -89,6 +89,15 @@ type RunStepSnapshot struct {
 	ArtifactRefs  []string      `json:"artifact_refs,omitempty"`
 }
 
+// RunExecutionBudget 保存一次 Run 的累计资源消耗，waiting_input 恢复时继续使用。
+type RunExecutionBudget struct {
+	LLMCalls            int        `json:"llm_calls"`
+	ToolCalls           int        `json:"tool_calls"`
+	TotalTokens         int        `json:"total_tokens"`
+	ElapsedMilliseconds int64      `json:"elapsed_milliseconds,omitempty"`
+	StartedAt           *time.Time `json:"started_at,omitempty"`
+}
+
 // RunExecutionSnapshot 是 waiting_input 恢复所需的最小、可持久化执行事实。
 type RunExecutionSnapshot struct {
 	SnapshotRevision  int                `json:"snapshot_revision"`
@@ -100,6 +109,7 @@ type RunExecutionSnapshot struct {
 	CurrentStepID     string             `json:"current_step_id"`
 	Steps             []RunStepSnapshot  `json:"steps"`
 	WaitingCheckpoint *WaitingCheckpoint `json:"waiting_checkpoint,omitempty"`
+	Budget            RunExecutionBudget `json:"budget"`
 }
 
 // Clone 返回独立快照，防止调用方的可变 slice 影响已验证的执行事实。
@@ -115,6 +125,10 @@ func (s RunExecutionSnapshot) Clone() RunExecutionSnapshot {
 	if s.WaitingCheckpoint != nil {
 		checkpoint := *s.WaitingCheckpoint
 		cloned.WaitingCheckpoint = &checkpoint
+	}
+	if s.Budget.StartedAt != nil {
+		started := *s.Budget.StartedAt
+		cloned.Budget.StartedAt = &started
 	}
 	return cloned
 }
@@ -208,6 +222,7 @@ type Run struct {
 
 // RunMessage 是后续 messages 持久化表的领域模型。
 type RunMessage struct {
+	RequestedModelID string      `json:"requested_model_id,omitempty"`
 	ID               string      `json:"id"`
 	SessionID        string      `json:"session_id"`
 	RunID            string      `json:"run_id"`

@@ -900,3 +900,36 @@ func TestRunRepo_FinishTerminal_RollsBackStatusWhenFinalMessageFails(t *testing.
 	require.NoError(t, err)
 	assert.Len(t, messages, 1)
 }
+
+func TestRunRepo_UnownedCancelWaitsForLeaseExpiry(t *testing.T) {
+	ctx := context.Background()
+	repo := testRunRepository(t)
+	sessionID := createSessionForTest(t)
+	t.Cleanup(func() { CleanupSession(t, sessionID) })
+	run := newRunForTest(sessionID, uuid.NewString())
+	_, _, err := repo.CreateWithInitialMessage(ctx, run, initialRunMessage(run))
+	require.NoError(t, err)
+	leased, claimed, err := repo.(repository.ExecutionLeaseRepository).ClaimExecution(ctx, run.ID, "remote", time.Minute)
+	require.NoError(t, err)
+	require.True(t, claimed)
+	changed, err := repo.TransitionStatus(ctx, run.ID, []model.RunStatus{model.RunStatusRunning}, model.RunStatusCancelling)
+	require.NoError(t, err)
+	require.True(t, changed)
+
+	// 无租约句柄的调用方不能提前结束另一个实例正在执行的 Run。
+	finish := func() bool {
+		changed, err := repo.TransitionStatus(ctx, run.ID, []model.RunStatus{model.RunStatusCancelling}, model.RunStatusCancelled)
+		require.NoError(t, err)
+		return changed
+	}
+	require.False(t, finish())
+	_, err = testDB.Pool.Exec(ctx, `UPDATE runs SET execution_lease_until = CURRENT_TIMESTAMP - INTERVAL '1 second' WHERE id = $1`, run.ID)
+	require.NoError(t, err)
+	require.True(t, finish())
+	current, err := repo.GetByID(ctx, run.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStatusCancelled, current.Status)
+	require.Empty(t, current.ExecutionOwner)
+	require.Nil(t, current.ExecutionLeaseUntil)
+	require.Equal(t, leased.ExecutionFence, current.ExecutionFence)
+}

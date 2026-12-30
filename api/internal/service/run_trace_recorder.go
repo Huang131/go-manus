@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -39,8 +40,23 @@ func (p *RunTraceEventPublisher) Publish(ctx context.Context, runID string, even
 		return errors.New("run trace event is nil")
 	}
 	if model.IsPersistableRunTraceEvent(event.GetType()) {
-		if err := p.appendTrace(ctx, runID, event); err != nil {
+		sequence, err := p.appendTrace(ctx, runID, event)
+		if err != nil {
 			return err
+		}
+		if sequence > 0 && p.redis != nil {
+			// 保留原始实时内容，历史和 SSE 共用业务序号，Redis ID 只用作游标。
+			var payload map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(event.ToJSON()), &payload); err != nil || payload == nil {
+				return errors.New("invalid trace event object")
+			}
+			payload["run_id"], _ = json.Marshal(runID)
+			payload["trace_sequence"], _ = json.Marshal(sequence)
+			data, err := json.Marshal(payload)
+			if err != nil {
+				return err
+			}
+			event = sequencedEvent{BaseEvent: event, data: string(data)}
 		}
 	}
 	if p.redis == nil {
@@ -64,13 +80,20 @@ func (p *RunTraceEventPublisher) MarkCompleted(ctx context.Context, runID string
 	return marker.MarkCompleted(ctx, runID)
 }
 
-func (p *RunTraceEventPublisher) appendTrace(ctx context.Context, runID string, event model.BaseEvent) error {
+type sequencedEvent struct {
+	model.BaseEvent
+	data string
+}
+
+func (e sequencedEvent) ToJSON() string { return e.data }
+
+func (p *RunTraceEventPublisher) appendTrace(ctx context.Context, runID string, event model.BaseEvent) (int64, error) {
 	if p.store == nil {
-		return fmt.Errorf("%w: trace store is nil", ErrRunTracePersistence)
+		return 0, fmt.Errorf("%w: trace store is nil", ErrRunTracePersistence)
 	}
 	payload, err := model.SafeRunTracePayload(event)
 	if err != nil {
-		return fmt.Errorf("%w: build run trace payload: %v", ErrRunTracePersistence, err)
+		return 0, fmt.Errorf("%w: build run trace payload: %v", ErrRunTracePersistence, err)
 	}
 	trace := &model.RunTraceEvent{
 		RunID:     runID,
@@ -79,7 +102,7 @@ func (p *RunTraceEventPublisher) appendTrace(ctx context.Context, runID string, 
 		CreatedAt: time.Now().UTC(),
 	}
 	if err := p.store.Append(ctx, runID, trace); err != nil {
-		return fmt.Errorf("%w: append run trace event: %w", ErrRunTracePersistence, err)
+		return 0, fmt.Errorf("%w: append run trace event: %w", ErrRunTracePersistence, err)
 	}
-	return nil
+	return trace.Sequence, nil
 }

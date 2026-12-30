@@ -117,7 +117,7 @@ const runColumns = `id, session_id, status, idempotency_key, settings_snapshot, 
 	execution_snapshot, snapshot_revision, waiting_message_id, error_code, error_message,
 	started_at, finished_at, execution_owner, execution_lease_until, execution_fence, created_at, updated_at`
 
-const runMessageColumns = `id, session_id, run_id, idempotency_key, reply_to_message_id, role, content, attachments, created_at`
+const runMessageColumns = `id, session_id, run_id, idempotency_key, reply_to_message_id, role, content, attachments, created_at, requested_model_id`
 
 // CreateWithInitialMessage 原子创建 pending Run 和首条用户输入。
 //
@@ -239,10 +239,10 @@ func (r *PostgresRunRepository) insertMessage(ctx context.Context, message *mode
 		return fmt.Errorf("encode message attachments: %w", err)
 	}
 	_, err = r.queryer().Exec(ctx, `
-		INSERT INTO messages (id, session_id, run_id, idempotency_key, reply_to_message_id, role, content, attachments, created_at)
-		VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, ''), $6, $7, $8, $9)
+		INSERT INTO messages (id, session_id, run_id, idempotency_key, reply_to_message_id, role, content, attachments, created_at, requested_model_id)
+		VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, ''), $6, $7, $8, $9, $10)
 	`, message.ID, message.SessionID, message.RunID, message.IdempotencyKey, message.ReplyToMessageID,
-		message.Role, message.Content, attachments, message.CreatedAt,
+		message.Role, message.Content, attachments, message.CreatedAt, message.RequestedModelID,
 	)
 	return err
 }
@@ -434,7 +434,7 @@ func scanRunMessage(s rowScanner) (*model.RunMessage, error) {
 	var attachments []byte
 	if err := s.Scan(
 		&message.ID, &message.SessionID, &message.RunID, &idempotencyKey, &replyToMessageID,
-		&message.Role, &message.Content, &attachments, &message.CreatedAt,
+		&message.Role, &message.Content, &attachments, &message.CreatedAt, &message.RequestedModelID,
 	); err != nil {
 		return nil, err
 	}
@@ -464,14 +464,19 @@ func (r *PostgresRunRepository) TransitionStatus(ctx context.Context, id string,
 	for i, status := range from {
 		statuses[i] = string(status)
 	}
+	// 无执行句柄的取消只能清理无主或已过期的 Run。租约校验与状态迁移
+	// 由同一条 SQL 完成，防止用本机旧句柄或时钟覆盖仍在运行的新持有者。
 	tag, err := r.queryer().Exec(ctx, `
 		UPDATE runs
 		SET status = $3::varchar,
+			execution_owner = CASE WHEN $3::varchar = 'cancelled' THEN NULL ELSE execution_owner END,
+			execution_lease_until = CASE WHEN $3::varchar = 'cancelled' THEN NULL ELSE execution_lease_until END,
 			waiting_message_id = CASE WHEN $3::varchar = 'waiting_input' THEN waiting_message_id ELSE NULL END,
 			started_at = CASE WHEN $3::varchar = 'running' AND started_at IS NULL THEN CURRENT_TIMESTAMP(0) ELSE started_at END,
 			finished_at = CASE WHEN $3::varchar IN ('succeeded', 'failed', 'cancelled', 'interrupted') THEN CURRENT_TIMESTAMP(0) ELSE finished_at END,
 			updated_at = CURRENT_TIMESTAMP(0)
 		WHERE id = $1 AND status = ANY($2)
+		  AND ($3::varchar <> 'cancelled' OR execution_lease_until IS NULL OR execution_lease_until <= CURRENT_TIMESTAMP(6))
 	`, id, statuses, to)
 	if err != nil {
 		return false, err
@@ -819,7 +824,7 @@ func (r *PostgresRunRepository) ResumeWaitingInput(ctx context.Context, runID st
 		}
 		if existing != nil {
 			if !sameClientInput(existing, answer) {
-				return fmt.Errorf("idempotency key is already bound to different input")
+				return apperr.Conflict("idempotency key is already bound to different input")
 			}
 			run, err := bound.GetByID(ctx, runID)
 			if err != nil {
@@ -946,6 +951,7 @@ func sameClientInput(existing, incoming *model.RunMessage) bool {
 		existing.ReplyToMessageID == incoming.ReplyToMessageID &&
 		existing.Role == incoming.Role &&
 		existing.Content == incoming.Content &&
+		existing.RequestedModelID == incoming.RequestedModelID &&
 		reflect.DeepEqual(existing.Attachments, incoming.Attachments)
 }
 

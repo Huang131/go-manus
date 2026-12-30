@@ -6,6 +6,7 @@ import {ChatInput, type ChatInputRef} from '@/components/chat-input'
 import {SuggestedQuestions} from '@/components/suggested-questions'
 import {sessionApi} from '@/lib/api/session'
 import {runApi} from '@/lib/api/run'
+import {modelRejected, prepareRunSend, type PendingSend} from '@/lib/run-stream-recovery'
 import type {FileInfo} from '@/lib/api/types'
 import {toast} from 'sonner'
 
@@ -13,11 +14,7 @@ export default function Page() {
   const router = useRouter()
   const chatInputRef = useRef<ChatInputRef>(null)
   const [sending, setSending] = useState(false)
-  const pendingSendRef = useRef<{
-    fingerprint: string
-    sessionId?: string
-    key: string
-  } | null>(null)
+  const pendingSendRef = useRef<(PendingSend & {sessionId?: string}) | null>(null)
 
   const handleQuestionClick = (question: string) => {
     chatInputRef.current?.setInputText(question)
@@ -28,13 +25,12 @@ export default function Page() {
 
     setSending(true)
     const attachments = files.map((file) => file.id)
-    const fingerprint = JSON.stringify({ message, attachments, modelId: modelId || '' })
-    const pending: NonNullable<typeof pendingSendRef.current> = pendingSendRef.current?.fingerprint === fingerprint
-      ? pendingSendRef.current
-      : { fingerprint, key: crypto.randomUUID() }
-    pendingSendRef.current = pending
-
     try {
+      const fingerprint = JSON.stringify({ message, attachments })
+      const pending: NonNullable<typeof pendingSendRef.current> = prepareRunSend(
+        pendingSendRef.current, fingerprint, null, null, modelId,
+      )
+      pendingSendRef.current = pending
       // 复用本次未确认发送对应的 Session 和 key。Run 创建可能已经在服务端
       // 成功，只是响应丢失。新的 key 会把重试误当成另一项任务。
       let sessionId = pending.sessionId
@@ -50,6 +46,7 @@ export default function Page() {
       router.push(`/sessions/${sessionId}`)
       
     } catch (error) {
+      if (!pendingSendRef.current?.sessionId || modelRejected(error)) pendingSendRef.current = null
       const errorMessage = error instanceof Error ? error.message : '创建会话失败'
       toast.error(errorMessage)
       setSending(false)

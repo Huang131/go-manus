@@ -11,9 +11,8 @@ import (
 // 用于在流结束时把 content 拼起来
 func MergeDeltas(modelName string, deltas []LLMDelta) *LLMResponse {
 	resp := &LLMResponse{
-		Model:        modelName,
-		FinishReason: FinishReasonStop,
-		Message:      Message{Role: model.RoleAssistant},
+		Model:   modelName,
+		Message: Message{Role: model.RoleAssistant},
 	}
 	toolCalls := make(map[int]*ToolCall)
 	reasoningBlocks := make(map[int]*ReasoningBlock)

@@ -192,18 +192,9 @@ func (s *defaultRunApplicationService) Create(ctx context.Context, input CreateA
 	if run.Status != model.RunStatusPending {
 		return &ApplicationRun{Run: run}, nil
 	}
-	handle, err := s.startExecution(ctx, run.ID, []llmcore.Message{{
+	return s.startExecution(ctx, run, []llmcore.Message{{
 		Role: model.RoleUser, ContentText: input.Content, Attachments: append([]string(nil), input.AttachmentIDs...),
 	}}, attachmentContexts)
-	if err != nil {
-		return nil, err
-	}
-	// Start 成功即表示执行器已同步完成 pending -> running；再次读取只会让
-	// 已启动的请求因刷新失败误报失败，返回确定的状态迁移结果即可。
-	started := *run
-	started.Status = model.RunStatusRunning
-	started.ExecutionSnapshot = run.ExecutionSnapshot.Clone()
-	return &ApplicationRun{Run: &started, Handle: handle}, nil
 }
 
 // SubmitInput 持久化 waiting_input 回答后重新启动同一 Run 的执行上下文。
@@ -213,29 +204,26 @@ func (s *defaultRunApplicationService) SubmitInput(ctx context.Context, runID st
 	}
 	// 已持久化的回答是幂等重试：附件可能已过期或被清理，不能阻塞返回已应用结果。
 	// RunService 仍会校验消息内容和回复目标，避免同一键绑定不同请求。
-	applied, err := s.inputAlreadyApplied(ctx, runID, input.IdempotencyKey)
+	history, err := s.runs.ListMessages(ctx, runID)
 	if err != nil {
-		return nil, err
+		return nil, apperr.ToInternal(err)
 	}
-	var files []model.File
-	if !applied {
-		files, err = s.resolveFilesForRun(ctx, runID, input.Attachments)
-		if err != nil {
-			// 首次检查与附件读取之间，另一个相同请求可能已原子写入回答。
-			// 仅在第二次确认相同幂等键已存在时才进入领域层：这样既能让
-			// 重试跨过已清理的附件，也不会把无效附件持久化为一次新恢复。
-			appliedAfterFailure, checkErr := s.inputAlreadyApplied(ctx, runID, input.IdempotencyKey)
-			if checkErr != nil {
-				return nil, checkErr
-			}
-			if !appliedAfterFailure {
-				return nil, err
-			}
-			return s.submitAppliedInput(ctx, runID, input)
+	if input.IdempotencyKey != "" && findMessageByIdempotency(history, input.IdempotencyKey) != nil {
+		return s.submitAppliedInput(ctx, runID, input)
+	}
+	// 回答提交会将 Run 改为 running，耗时的附件重载必须先完成。
+	attachmentContexts, err := s.resumeAttachments(ctx, runID, input, history)
+	if err != nil {
+		// 另一个请求可能在附件清理前已提交同一份回答，允许按幂等键复核。
+		applied, checkErr := s.inputAlreadyApplied(ctx, runID, input.IdempotencyKey)
+		if checkErr != nil {
+			return nil, checkErr
 		}
+		if !applied {
+			return nil, err
+		}
+		return s.submitAppliedInput(ctx, runID, input)
 	}
-	// 用户回答落库会把 Run 改回 running。先准备附件上下文，缩短无租约状态的间隔。
-	attachmentContexts := s.loadAttachments(ctx, files, input.Content)
 	resume, err := s.runs.SubmitInput(ctx, runID, input)
 	if err != nil {
 		return nil, err
@@ -246,11 +234,7 @@ func (s *defaultRunApplicationService) SubmitInput(ctx context.Context, runID st
 	if !resume.StartExecution {
 		return &ApplicationRun{Run: resume.Run}, nil
 	}
-	handle, err := s.startExecution(ctx, runID, resume.Messages, attachmentContexts)
-	if err != nil {
-		return nil, err
-	}
-	return &ApplicationRun{Run: resume.Run, Handle: handle}, nil
+	return s.startExecution(ctx, resume.Run, resume.Messages, attachmentContexts)
 }
 
 // submitAppliedInput 让领域层复核已持久化回答的完整契约，并返回其当前 Run 快照。
@@ -408,12 +392,54 @@ func (s *defaultRunApplicationService) resolveFiles(ctx context.Context, session
 	return files, nil
 }
 
-func (s *defaultRunApplicationService) resolveFilesForRun(ctx context.Context, runID string, ids []string) ([]model.File, error) {
+// resumeAttachments 只恢复本 Run 中用户明确提交过的文件。新附件必须有效，
+// 历史附件已删除时保留提示，不给工具发放已失效的文件 ID。
+func (s *defaultRunApplicationService) resumeAttachments(ctx context.Context, runID string, input SubmitInputRequest, history []*model.RunMessage) ([]attachment.FileContext, error) {
 	run, err := s.Get(ctx, runID)
 	if err != nil {
 		return nil, err
 	}
-	return s.resolveFiles(ctx, run.SessionID, ids)
+	files, err := s.resolveFiles(ctx, run.SessionID, input.Attachments)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool)
+	for _, file := range files {
+		seen[file.ID] = true
+	}
+	var missing []attachment.FileContext
+	var query strings.Builder
+	for _, msg := range history {
+		if msg == nil || msg.Role != model.RoleUser || msg.RunID != runID || msg.SessionID != run.SessionID {
+			continue
+		}
+		// 用户本轮可能只回复了“是”，检索大文件时还需要原问题。
+		query.WriteString(msg.Content)
+		query.WriteByte('\n')
+		for _, raw := range msg.Attachments {
+			id := strings.TrimSpace(raw)
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			if s.files == nil {
+				return nil, apperr.FailedPrecondition("file lookup is unavailable")
+			}
+			file, err := s.files.GetBySessionAndID(ctx, run.SessionID, id)
+			if err != nil {
+				return nil, apperr.ToInternal(err)
+			}
+			if file == nil {
+				missing = append(missing, attachment.FileContext{
+					Filename: id, Mode: attachment.ModeSkipped, Notice: "历史附件已失效，如仍需使用请用户重新上传",
+				})
+				continue
+			}
+			files = append(files, *file)
+		}
+	}
+	query.WriteString(input.Content)
+	return append(s.loadAttachments(ctx, files, query.String()), missing...), nil
 }
 
 func (s *defaultRunApplicationService) loadAttachments(ctx context.Context, files []model.File, message string) []attachment.FileContext {
@@ -427,9 +453,25 @@ func (s *defaultRunApplicationService) loadAttachments(ctx context.Context, file
 // 使用 WithoutCancel 是有意的：HTTP 请求结束后，已持久化的 Run 仍需继续执行。
 func (s *defaultRunApplicationService) startExecution(
 	ctx context.Context,
-	runID string,
+	run *model.Run,
 	messages []llmcore.Message,
 	contexts []attachment.FileContext,
-) (*RunExecutionHandle, error) {
-	return s.executor.Start(context.WithoutCancel(ctx), runID, messages, contexts)
+) (*ApplicationRun, error) {
+	handle, err := s.executor.Start(context.WithoutCancel(ctx), run.ID, messages, contexts)
+	if err != nil {
+		return nil, err
+	}
+	if !handle.startedLocally() {
+		// 领取失败、重复请求复用正在启动的句柄，都不能证明任务已进入 running。
+		current, err := s.Get(ctx, run.ID)
+		if err != nil {
+			return nil, err
+		}
+		return &ApplicationRun{Run: current}, nil
+	}
+	// 已经领取的请求仍免二次查库，避免把刷新失败误报成启动失败。
+	started := *run
+	started.Status = model.RunStatusRunning
+	started.ExecutionSnapshot = run.ExecutionSnapshot.Clone()
+	return &ApplicationRun{Run: &started, Handle: handle}, nil
 }

@@ -76,6 +76,8 @@ func (r *postgresRunTraceRepository) Append(ctx context.Context, runID string, e
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit run trace event: %w", err)
 	}
+	// 只向实时流传递已提交的序号。
+	event.Sequence = sequence
 	return nil
 }
 

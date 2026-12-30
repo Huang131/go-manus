@@ -6,6 +6,9 @@ import (
 	"strings"
 )
 
+// ErrIncompleteStream 表示模型没能交付完整的响应，不能用部分正文、计划或工具参数继续执行。
+var ErrIncompleteStream = errors.New("模型响应不完整")
+
 // ErrorKind 上游错误分类
 // Orchestrator 据此决定是否 fallback / 重试
 type ErrorKind string

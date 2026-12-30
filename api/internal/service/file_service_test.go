@@ -195,7 +195,7 @@ func TestFileServiceDeleteFileDeletesStorageAndRepo(t *testing.T) {
 }
 
 // TestFileServiceDeleteFileStorageError 存储删除失败不再使整个操作失败：
-// DB 记录先删（避免反向僵尸），残留对象仅告警、由 bucket 生命周期策略兜底。
+// 数据库已登记待删除对象，定时任务负责重试。
 func TestFileServiceDeleteFileStorageError(t *testing.T) {
 	file := &model.File{ID: "file-1", Key: "k"}
 	storage := &MockFileStorage{deleteErr: errors.New("s3 delete failed")}

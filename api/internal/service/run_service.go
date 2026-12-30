@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Huang131/go-manus/api/internal/apperr"
+	"github.com/Huang131/go-manus/api/internal/llm"
 	"github.com/Huang131/go-manus/api/internal/llmcore"
 	"github.com/Huang131/go-manus/api/internal/model"
 	"github.com/Huang131/go-manus/api/internal/repository"
@@ -136,14 +137,15 @@ func (s *defaultRunService) Create(ctx context.Context, input CreateRunInput) (*
 		UpdatedAt:        now,
 	}
 	initial := &model.RunMessage{
-		ID:             uuid.NewString(),
-		SessionID:      run.SessionID,
-		RunID:          run.ID,
-		IdempotencyKey: run.IdempotencyKey,
-		Role:           model.RoleUser,
-		Content:        input.Content,
-		Attachments:    append([]string(nil), input.Attachments...),
-		CreatedAt:      now,
+		RequestedModelID: llm.ModelIDFromContext(ctx),
+		ID:               uuid.NewString(),
+		SessionID:        run.SessionID,
+		RunID:            run.ID,
+		IdempotencyKey:   run.IdempotencyKey,
+		Role:             model.RoleUser,
+		Content:          input.Content,
+		Attachments:      append([]string(nil), input.Attachments...),
+		CreatedAt:        now,
 	}
 	created, inserted, err := s.store.CreateWithInitialMessage(ctx, run, initial)
 	if err != nil {
@@ -155,7 +157,7 @@ func (s *defaultRunService) Create(ctx context.Context, input CreateRunInput) (*
 			return nil, normalizeRunError(err)
 		}
 		storedInput := findMessageByIdempotency(messages, input.IdempotencyKey)
-		if storedInput == nil || !sameInitialInput(storedInput, created, input) {
+		if storedInput == nil || storedInput.RequestedModelID != initial.RequestedModelID || !sameInitialInput(storedInput, created, input) {
 			return nil, apperr.Conflict("idempotency key is already bound to different input")
 		}
 	}
@@ -429,7 +431,14 @@ func (s *defaultRunService) finish(ctx context.Context, runID string, result Run
 		terminal = repository.TerminalTransition{Status: model.RunStatusSucceeded, Snapshot: result.Snapshot}
 	case RunExecutionFailed:
 		terminal = repository.TerminalTransition{Status: model.RunStatusFailed, Snapshot: result.Snapshot, ErrorCode: "execution_failed", ErrorMessage: errorMessage(result.Error)}
-		if errors.Is(result.Error, ErrRunPersistence) {
+		switch {
+		case llmcore.IsKind(result.Error, llmcore.KindTimeout), errors.Is(result.Error, context.DeadlineExceeded):
+			terminal.ErrorCode = "llm_timeout"
+		case errors.Is(result.Error, llmcore.ErrIncompleteStream):
+			terminal.ErrorCode = "llm_stream_incomplete"
+		case llmcore.IsKind(result.Error, llmcore.KindRateLimit):
+			terminal.ErrorCode = "llm_rate_limited"
+		case errors.Is(result.Error, ErrRunPersistence):
 			terminal.ErrorCode = "persistence_failed"
 		}
 	case RunExecutionInterrupted:
@@ -541,7 +550,7 @@ func (s *defaultRunService) SubmitInput(ctx context.Context, runID string, input
 		return nil, normalizeRunError(err)
 	}
 	if existing := findMessageByIdempotency(messages, input.IdempotencyKey); existing != nil {
-		if !sameInputMessage(existing, run, input) {
+		if existing.RequestedModelID != llm.ModelIDFromContext(ctx) || !sameInputMessage(existing, run, input) {
 			return nil, apperr.Conflict("idempotency key is already bound to different input")
 		}
 		return &RunResume{Run: run, AlreadyApplied: true}, nil
@@ -557,6 +566,7 @@ func (s *defaultRunService) SubmitInput(ctx context.Context, runID string, input
 		return nil, apperr.FailedPrecondition(err.Error())
 	}
 	answer := &model.RunMessage{
+		RequestedModelID: llm.ModelIDFromContext(ctx),
 		ID:               uuid.NewString(),
 		SessionID:        run.SessionID,
 		RunID:            run.ID,
@@ -567,7 +577,7 @@ func (s *defaultRunService) SubmitInput(ctx context.Context, runID string, input
 		Attachments:      append([]string(nil), input.Attachments...),
 		CreatedAt:        time.Now().UTC(),
 	}
-	contextMessages, err := BuildResumeMessages(*initial, run.ExecutionSnapshot, *question, *answer)
+	contextMessages, err := BuildResumeMessages(*initial, run.ExecutionSnapshot, *question, *answer, messages...)
 	if err != nil {
 		return nil, apperr.FailedPrecondition(fmt.Sprintf("cannot rebuild run context: %v", err))
 	}
@@ -695,7 +705,8 @@ func (s *defaultRunService) ReconcileCancelling(ctx context.Context, id string) 
 		if getErr != nil {
 			return nil, getErr
 		}
-		if current.Status == model.RunStatusCancelled {
+		// 当前租约仍有效时，保留 cancelling，等待持有者带 fence 写入终态。
+		if current.Status == model.RunStatusCancelled || current.Status == model.RunStatusCancelling {
 			return current, nil
 		}
 		return nil, runStatusConflict(current, "cancelling reconciliation lost the state race")
@@ -703,6 +714,8 @@ func (s *defaultRunService) ReconcileCancelling(ctx context.Context, id string) 
 	// 条件更新已提交 cancelled；避免将成功收敛误报为一次刷新读取失败。
 	cancelled := *run
 	cancelled.Status = model.RunStatusCancelled
+	cancelled.ExecutionOwner = ""
+	cancelled.ExecutionLeaseUntil = nil
 	cancelled.ExecutionSnapshot = run.ExecutionSnapshot.Clone()
 	return &cancelled, nil
 }

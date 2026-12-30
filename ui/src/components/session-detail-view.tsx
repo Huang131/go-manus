@@ -11,6 +11,7 @@ import { FilePreviewPanel } from '@/components/file-preview-panel'
 import { ToolPreviewPanel } from '@/components/tool-preview-panel'
 import { VNCOverlay } from '@/components/vnc-overlay'
 import { useSessionDetail } from '@/hooks/use-session-detail'
+import { modelRejected } from '@/lib/run-stream-recovery'
 import { getToolKind } from '@/components/tool-use/utils'
 import {
   eventsToTimeline,
@@ -64,7 +65,10 @@ export function SessionDetailView({ sessionId, initialMessage, initialAttachment
     refreshFiles,
     sendMessage,
     streaming,
-    lastSendError,
+    canCancel,
+    hasOlder,
+    loadOlder,
+    loadingOlder,
     streamingText,
     cancelRun,
   } = useSessionDetail(sessionId)
@@ -72,8 +76,6 @@ export function SessionDetailView({ sessionId, initialMessage, initialAttachment
   // 模型选择状态（提升到此处持有：chat-input 只做受控展示，
   // 支持失败后从外部把选择切换为 Auto 并重发）
   const [selectedModelId, setSelectedModelId] = useState<string>(AUTO_MODEL_ID)
-  // 上一次发送记录：失败时用于"切换 Auto 重试"
-  const lastSendRef = useRef<{message: string; files: FileInfo[]; modelId?: string} | null>(null)
   const [autoRetry, setAutoRetry] = useState<{message: string; files: FileInfo[]} | null>(null)
   const [initialMessageSentSessionId, setInitialMessageSentSessionId] = useState<string | null>(null)
   const [selectedHistoryFileIDs, setSelectedHistoryFileIDs] = useState<string[]>([])
@@ -114,13 +116,6 @@ export function SessionDetailView({ sessionId, initialMessage, initialAttachment
       }
     }
   }, [modelSelectionKey])
-
-  // 发送链路出错（404 预检/SSE error）且当时选定了具体模型 → 给出切 Auto 重试入口
-  useEffect(() => {
-    if (lastSendError && lastSendRef.current?.modelId) {
-      setAutoRetry({message: lastSendRef.current.message, files: lastSendRef.current.files})
-    }
-  }, [lastSendError])
 
   const timeline = useMemo(() => eventsToTimeline(events), [events])
   const planSteps = useMemo(() => getLatestPlanFromEvents(events), [events])
@@ -240,16 +235,13 @@ export function SessionDetailView({ sessionId, initialMessage, initialAttachment
 
   const handleSend = useCallback(
     async (message: string, uploadedFiles: FileInfo[], modelId?: string) => {
-      lastSendRef.current = {message, files: uploadedFiles, modelId}
+      setAutoRetry(null)
       try {
         const attachmentIds = uploadedFiles.map((f) => f.id)
         await sendMessage(message, attachmentIds, modelId)
-        setAutoRetry(null)
       } catch (e) {
         toast.error(e instanceof Error ? e.message : '发送失败，请重试')
-        // 选定了具体模型且发送失败（如模型不存在/上游不可用）：
-        // 给出"切换 Auto 重试"的快速恢复路径（对齐 Cursor 的错误恢复交互）
-        if (modelId) {
+        if (modelId && modelRejected(e)) {
           setAutoRetry({message, files: uploadedFiles})
         }
         throw e
@@ -263,8 +255,7 @@ export function SessionDetailView({ sessionId, initialMessage, initialAttachment
     handleModelSelect(AUTO_MODEL_ID)
     const {message, files} = autoRetry
     setAutoRetry(null)
-    chatInputRef.current?.clear()
-    handleSend(message, files, undefined).catch(() => {
+    handleSend(message, files, undefined).then(() => chatInputRef.current?.clear()).catch(() => {
       // 重试失败已在 handleSend 内 toast，不再叠加
     })
   }, [autoRetry, handleModelSelect, handleSend])
@@ -324,9 +315,13 @@ export function SessionDetailView({ sessionId, initialMessage, initialAttachment
   const handleStop = useCallback(async () => {
     if (!session) return
     try {
-      await cancelRun()
-      toast.success('任务已停止')
-      refresh()
+      const run = await cancelRun()
+      if (run?.status === 'cancelled') {
+        toast.success('任务已停止')
+        await refresh()
+      } else if (run?.status === 'cancelling') {
+        toast.info('已请求停止，正在等待任务结束')
+      }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '停止任务失败')
     }
@@ -411,6 +406,11 @@ export function SessionDetailView({ sessionId, initialMessage, initialAttachment
                 </Button>
               )}
               <div className="flex flex-col w-full gap-3 pt-3">
+                {hasOlder && (
+                  <Button variant="ghost" size="sm" disabled={loadingOlder} onClick={loadOlder}>
+                    {loadingOlder ? '正在读取历史…' : '加载更早的任务'}
+                  </Button>
+                )}
                 {timeline.length === 0 && !streaming && !hasInitialMessage && (
                   <div className="flex items-center justify-center py-8 text-sm text-gray-500">
                     暂无对话记录，在下方输入任务或提问
@@ -480,7 +480,7 @@ export function SessionDetailView({ sessionId, initialMessage, initialAttachment
                 onRemoveReferencedFile={handleRemoveReferencedFile}
                 onClearReferencedFiles={() => setSelectedHistoryFileIDs([])}
                 isRunning={session?.status === 'running'}
-                onStop={handleStop}
+                onStop={canCancel ? handleStop : undefined}
               />
             </div>
           </div>

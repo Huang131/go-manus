@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -37,6 +38,29 @@ const llmStreamOverallTimeout = 10 * time.Minute
 // streamContext 为流式请求派生带整体截止的 context，保留父 ctx 的取消语义。
 func streamContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(ctx, llmStreamOverallTimeout)
+}
+
+// reportStreamFailure 使用仍然有效的调用方上下文报告子请求超时。
+// finish_reason / stop_reason 是模型的完成信号，不能用普通 EOF 代替。
+func reportStreamFailure(parent, stream context.Context, deltas chan<- llmcore.LLMDelta, finished bool, err error) {
+	if parent.Err() != nil {
+		return
+	}
+	if stream.Err() != nil {
+		err = stream.Err()
+	}
+	if err == nil && finished {
+		return
+	}
+	if err == nil {
+		err = llmcore.ErrIncompleteStream
+	} else if !errors.Is(err, context.DeadlineExceeded) {
+		err = fmt.Errorf("%w: %w", llmcore.ErrIncompleteStream, err)
+	}
+	// 即使消费者意外离开也不能在错误通知上无限等待。
+	ctx, cancel := context.WithTimeout(parent, time.Second)
+	defer cancel()
+	sendStreamDelta(ctx, deltas, llmcore.LLMDelta{Error: err.Error(), Cause: err})
 }
 
 // LLMRequest LLM 请求参数。

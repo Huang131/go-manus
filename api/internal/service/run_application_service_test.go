@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/Huang131/go-manus/api/internal/agent/attachment"
 	"github.com/Huang131/go-manus/api/internal/apperr"
@@ -492,5 +493,116 @@ func TestRunApplicationServiceListHistoryBatchesMessagesAndTraceEvents(t *testin
 	}
 	if page.Total != 3 || page.Limit != 20 || page.Offset != 5 {
 		t.Fatalf("pagination = %+v, want total=3 limit=20 offset=5", page)
+	}
+}
+
+func TestRunApplicationResumeReloadsOnlyUserAttachmentsForThisRun(t *testing.T) {
+	ctx := context.Background()
+	store, initial, first := waitingRunFixture()
+	initial.Attachments = []string{"original", "deleted"}
+	first.Attachments = []string{"assistant-file"}
+	runs := NewRunService(store)
+	_, err := runs.SubmitInput(ctx, store.run.ID, SubmitInputRequest{
+		IdempotencyKey: "first", ReplyToMessageID: first.ID, Content: "杭州", Attachments: []string{"original", "reply"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := &model.RunMessage{ID: "question-2", RunID: store.run.ID, SessionID: store.run.SessionID, Role: model.RoleAssistant, Content: "日期？"}
+	snapshot := store.run.ExecutionSnapshot.Clone()
+	snapshot.SnapshotRevision++
+	snapshot.WaitingCheckpoint.QuestionMessageID = second.ID
+	if _, err := runs.EnterWaitingInput(ctx, store.run.ID, snapshot, second); err != nil {
+		t.Fatal(err)
+	}
+	files := fileLookupStub{files: map[string]*model.File{}}
+	for _, id := range []string{"original", "reply", "assistant-file", "unrelated"} {
+		files.files[id] = &model.File{ID: id, SessionID: store.run.SessionID, Key: id, Filename: id + ".txt", MimeType: "text/plain"}
+	}
+	executor := &applicationExecutorStub{}
+	service := NewRunApplicationService(runs, nil, executor, sessionLookupStub{}, files, settingsSourceStub{}, attachment.NewLoader(&MockFileStorage{}), "prompt-hash")
+	input := SubmitInputRequest{IdempotencyKey: "second", ReplyToMessageID: second.ID, Content: "下周一"}
+	if _, err := service.SubmitInput(ctx, store.run.ID, input); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	var missingNotice bool
+	for _, item := range executor.contexts {
+		if item.Mode == attachment.ModeSkipped && item.FileID == "" && item.Notice != "" {
+			missingNotice = true
+			continue
+		}
+		if item.Content != "file-content" {
+			t.Fatalf("missing file content: %+v", item)
+		}
+		ids = append(ids, item.FileID)
+	}
+	if len(ids) != 2 || ids[0] != "original" || ids[1] != "reply" || !missingNotice {
+		t.Fatalf("resumed attachments = %+v, want original, reply and a notice without tool access for deleted file", executor.contexts)
+	}
+	if len(store.messages[4].Attachments) != 0 {
+		t.Fatal("historical files must not change the submitted payload or idempotency check")
+	}
+	if _, err := service.SubmitInput(ctx, store.run.ID, input); err != nil || executor.startCalls != 1 {
+		t.Fatalf("duplicate submit: %v starts=%d", err, executor.startCalls)
+	}
+}
+
+// 领取执行权时另一实例恰好已取消了同一个 Run。
+type cancelledAtClaimStore struct {
+	executorLeaseStoreStub
+	app *applicationRunStoreStub
+}
+
+func (s *cancelledAtClaimStore) ClaimExecution(context.Context, string, string, time.Duration) (*model.Run, bool, error) {
+	actual := *s.app.run
+	actual.Status = model.RunStatusCancelled
+	s.app.run = &actual
+	return nil, false, nil
+}
+
+func TestRunApplicationMissedClaimReturnsCurrentRun(t *testing.T) {
+	for _, flow := range []string{"create", "resume"} {
+		t.Run(flow, func(t *testing.T) {
+			store := &applicationRunStoreStub{}
+			executor := NewRunExecutor(&cancelledAtClaimStore{app: store}, &executorToolProviderStub{}, &executorEngineStub{})
+			app := NewRunApplicationService(store, nil, executor, sessionLookupStub{session: &model.Session{ID: "s"}}, nil, nil, nil, "hash")
+			var response *ApplicationRun
+			var err error
+			if flow == "create" {
+				response, err = app.Create(context.Background(), CreateApplicationRunInput{SessionID: "s", IdempotencyKey: "create", Content: "分析"})
+			} else {
+				store.run = &model.Run{ID: "run-1", SessionID: "s", Status: model.RunStatusRunning}
+				store.resume = &RunResume{Run: store.run, StartExecution: true}
+				response, err = app.SubmitInput(context.Background(), "run-1", SubmitInputRequest{IdempotencyKey: "answer", ReplyToMessageID: "q", Content: "确认"})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if response.Run.Status != model.RunStatusCancelled || response.Handle != nil {
+				t.Fatalf("missed claim returned status=%s handle=%v", response.Run.Status, response.Handle)
+			}
+		})
+	}
+}
+
+// 首次请求尚未完成租约领取，重复 POST 不能把 pending 误报成 running。
+func TestRunApplicationDuringClaimReturnsPersistedStatus(t *testing.T) {
+	store := &applicationRunStoreStub{run: &model.Run{
+		ID: "run-1", SessionID: "s", IdempotencyKey: "create", Status: model.RunStatusPending, PromptHash: "hash",
+	}}
+	worker := &blockingStartStore{started: make(chan struct{}), release: make(chan struct{}), err: errors.New("claim failed")}
+	exec := NewRunExecutor(worker, &executorToolProviderStub{}, &executorEngineStub{})
+	app := NewRunApplicationService(store, nil, exec, sessionLookupStub{session: &model.Session{ID: "s"}}, nil, nil, nil, "hash")
+	first := make(chan error, 1)
+	go func() { _, err := exec.Start(context.Background(), "run-1", nil); first <- err }()
+	<-worker.started
+	result, err := app.Create(context.Background(), CreateApplicationRunInput{SessionID: "s", IdempotencyKey: "create", Content: "分析"})
+	close(worker.release)
+	if err != nil || <-first == nil {
+		t.Fatalf("duplicate request failed or initial claim unexpectedly succeeded: %v", err)
+	}
+	if result.Run.Status != model.RunStatusPending || result.Handle != nil {
+		t.Fatalf("pending claim returned status=%s handle=%v", result.Run.Status, result.Handle)
 	}
 }

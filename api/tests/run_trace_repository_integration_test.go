@@ -110,3 +110,15 @@ func TestRunTraceRepositoryAppendDuringLeaseUpdate(t *testing.T) {
 		Type: model.EventTypeStep, Data: json.RawMessage(`{"step":{"id":"step-1"}}`),
 	}))
 }
+
+func TestTraceAppendReturnsCommittedSequence(t *testing.T) {
+	ctx := context.Background()
+	session := createSessionForTest(t)
+	defer CleanupSession(t, session)
+	run := newRunForTest(session, uuid.NewString())
+	_, _, err := testRunRepository(t).CreateWithInitialMessage(ctx, run, initialRunMessage(run))
+	require.NoError(t, err)
+	event := &model.RunTraceEvent{Type: model.EventTypeWait, Data: json.RawMessage(`{}`)}
+	require.NoError(t, repository.NewRunTraceRepository(testDB).Append(ctx, run.ID, event))
+	require.EqualValues(t, 1, event.Sequence)
+}

@@ -23,6 +23,8 @@ type FileRepository interface {
 	GetBySessionAndHash(ctx context.Context, sessionID, sha256 string) (*model.File, error)
 	Update(ctx context.Context, file *model.File) error
 	Delete(ctx context.Context, id string) error
+	PendingObjectDeletes(ctx context.Context, limit int) ([]string, error)
+	AckObjectDelete(ctx context.Context, key string) error
 	DeleteBySessionID(ctx context.Context, sessionID string) error
 	ListBySessionID(ctx context.Context, sessionID string) ([]*model.File, error)
 
@@ -168,7 +170,10 @@ func (r *PostgresFileRepository) Update(ctx context.Context, file *model.File) e
 // Delete 删除文件记录
 func (r *PostgresFileRepository) Delete(ctx context.Context, id string) error {
 	q := r.queryer()
-	query := `DELETE FROM files WHERE id = $1`
+	// 即使提交后进程立即退出，定时清理仍能找到删除目标。
+	query := `WITH removed AS (DELETE FROM files WHERE id = $1 RETURNING key)
+ INSERT INTO pending_object_deletes(object_key)
+ SELECT key FROM removed WHERE key <> '' ON CONFLICT DO NOTHING`
 	_, err := q.Exec(ctx, query, id)
 	return err
 }
@@ -252,4 +257,28 @@ func (r *PostgresFileRepository) DeleteByIDs(ctx context.Context, ids []string) 
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+// IsDuplicateFileContent 区分相同内容的并发写入和提交结果不确定的连接错误。
+func IsDuplicateFileContent(err error) bool {
+	return isUniqueConstraint(err, "uq_files_session_sha256")
+}
+
+// PendingObjectDeletes 轮转最旧的一批任务，防止单个失败对象堵塞队列。
+func (r *PostgresFileRepository) PendingObjectDeletes(ctx context.Context, limit int) ([]string, error) {
+	rows, err := r.queryer().Query(ctx, `WITH batch AS (
+ SELECT object_key FROM pending_object_deletes ORDER BY last_attempt_at,object_key
+ LIMIT $1 FOR UPDATE SKIP LOCKED
+ ) UPDATE pending_object_deletes AS d SET last_attempt_at=now()
+ FROM batch WHERE d.object_key=batch.object_key RETURNING d.object_key`, limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// AckObjectDelete 只在对象已删除后确认，重复删除同一个不可复用的 Key 是安全的。
+func (r *PostgresFileRepository) AckObjectDelete(ctx context.Context, key string) error {
+	_, err := r.queryer().Exec(ctx, `DELETE FROM pending_object_deletes WHERE object_key=$1`, key)
+	return err
 }

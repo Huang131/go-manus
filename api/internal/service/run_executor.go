@@ -49,6 +49,9 @@ type RunExecutionInput struct {
 	AttachmentContexts []attachment.FileContext
 	// EventPublisher 只承载短期实时事件；发布失败不能改变 Run 持久化结果。
 	EventPublisher RunEventPublisher
+	// ExecutionOwner 和 ExecutionFence 绑定工具登记与当前执行租约。
+	ExecutionOwner string
+	ExecutionFence int64
 }
 
 // RunEventPublisher 发布一次执行的实时事件。PostgreSQL 中的 Run/Message 仍是事实来源。
@@ -131,6 +134,18 @@ type RunExecutionHandle struct {
 	mu    sync.Mutex
 	err   error
 	ended bool
+	// 重复请求可以在首次 Start 领取成功前看到本句柄，不能据此推断已进入 running。
+	claimPending bool
+}
+
+// startedLocally 只有当前进程完成执行入场后才能确认 running。
+func (h *RunExecutionHandle) startedLocally() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return !h.claimPending
 }
 
 func (h *RunExecutionHandle) Done() <-chan struct{} { return h.done }
@@ -285,7 +300,7 @@ func (e *RunExecutor) Start(ctx context.Context, runID string, messages []llmcor
 		runContext, interrupt := context.WithCancelCause(ctx)
 		cancel = func() { interrupt(context.Canceled) }
 		ctx = runContext
-		handle = &RunExecutionHandle{done: make(chan struct{})}
+		handle = &RunExecutionHandle{done: make(chan struct{}), claimPending: true}
 		control = &runControl{handle: handle, cancel: cancel, interrupt: interrupt, phase: runControlRunning}
 		e.control[runID] = control
 		e.mu.Unlock()
@@ -294,8 +309,7 @@ func (e *RunExecutor) Start(ctx context.Context, runID string, messages []llmcor
 
 	run, leaseManaged, err := e.claimExecution(ctx, runID, control)
 	if errors.Is(err, errExecutionLeaseNotAcquired) {
-		// 另一实例已持有有效租约。当前请求仍可返回数据库中的 running
-		// Run，但不能在本进程创建第二个 Engine。
+		// 未领取也可能意味着任务已被取消。应用层会读取数据库状态。
 		e.removeControl(runID, control)
 		cancel()
 		control.handle.setResult(nil)
@@ -401,6 +415,9 @@ func (e *RunExecutor) Start(ctx context.Context, runID string, messages []llmcor
 		return handle, nil
 	}
 	e.mu.Unlock()
+	handle.mu.Lock()
+	handle.claimPending = false
+	handle.mu.Unlock()
 	go e.execute(ctx, cancel, run, messages, contexts, toolSet, control)
 	return handle, nil
 }
@@ -510,6 +527,7 @@ func (e *RunExecutor) execute(ctx context.Context, cancel context.CancelFunc, ru
 	result, err := e.executeEngine(ctx, RunExecutionInput{
 		RunID: run.ID, SessionID: run.SessionID, Settings: run.SettingsSnapshot, Snapshot: run.ExecutionSnapshot,
 		Messages: append([]llmcore.Message(nil), messages...), Tools: tools, AttachmentContexts: attachmentContexts, EventPublisher: e.publisher,
+		ExecutionOwner: control.owner, ExecutionFence: control.fence,
 	})
 	// Engine 已经退出后才释放外部工具连接，避免 in-flight 调用使用已关闭资源。
 	toolSet.Release()
@@ -791,7 +809,11 @@ func (e *RunExecutor) Cancel(ctx context.Context, runID string) (*model.Run, err
 		return nil, fmt.Errorf("request run cancel: %w", err)
 	}
 	control.cancelPersisted = true
-	if handleEnded(control.handle) {
+	if handleEnded(control.handle) || control.currentPhase() == runControlWaitingPersisted {
+		// 旧句柄结束的同时，另一实例可能已恢复同一个 Run 并领取新租约。
+		if executionLeaseActive(run, time.Now().UTC()) {
+			return run, nil
+		}
 		return e.reconcileCancellation(ctx, runID)
 	}
 	control.cancel()

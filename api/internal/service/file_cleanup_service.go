@@ -53,6 +53,16 @@ func (s *DefaultFileCleanupService) CleanExpiredFiles(ctx context.Context, expir
 	s.cleanupMu.Lock()
 	defer s.cleanupMu.Unlock()
 
+	// 每轮只领一次，存储异常时避免忙等。
+	if s.storage != nil && batchSize > 0 {
+		keys, err := s.repo.PendingObjectDeletes(ctx, batchSize)
+		if err != nil {
+			return 0, fmt.Errorf("list pending object deletions: %w", err)
+		}
+		for _, key := range keys {
+			deleteQueuedObject(ctx, s.repo, s.storage, key)
+		}
+	}
 	startTime := time.Now()
 	totalCleaned := 0
 	totalSize := int64(0)

@@ -171,3 +171,8 @@ func (s *MockFileStorage) GetURL(_ context.Context, key string) (string, error) 
 }
 
 var _ FileStorage = (*MockFileStorage)(nil)
+
+func (m *MockFileRepository) PendingObjectDeletes(context.Context, int) ([]string, error) {
+	return nil, nil
+}
+func (m *MockFileRepository) AckObjectDelete(context.Context, string) error { return nil }

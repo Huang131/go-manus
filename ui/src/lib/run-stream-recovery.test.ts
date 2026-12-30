@@ -169,3 +169,29 @@ test('重试沿用原键和回答目标，下一轮相同回答必须换键', ()
   assert.notEqual(prepareRunSend(original, '确认', 'run-1', 'question-2').key, original.key)
   assert.notEqual(prepareRunSend(original, '取消', 'run-1', 'question-1').key, original.key)
 })
+
+test('同一 Run 在历史和 SSE 中按 trace 序号去重，跨 Run 相同序号不冲突', async () => {
+  const {historyToEvents} = await import('./history-events')
+  const {eventsToTimeline} = await import('./session-events')
+  const traces = ['s1', 's1', 's2'].map((id, index) => ({
+    event_type: 'step' as const, run_id: 'run-1', sequence: index + 1, created_at: '',
+    data: {step: {id, description: id, status: 'running' as const}, status: index === 1 ? 'completed' : 'started'},
+  }))
+  let events = historyToEvents({
+    items: [{run: makeRun('running'), messages: [], events: traces}], total: 1, limit: 50, offset: 0,
+  }, [])
+  for (const trace of traces) {
+    events = appendUniqueEvent(events, {
+      type: trace.event_type, streamId: String(trace.sequence) + '-0',
+      data: {...trace.data, run_id: trace.run_id, trace_sequence: trace.sequence},
+    } as SSEEventData)
+  }
+  assert.deepEqual(eventsToTimeline(events).filter(item => item.kind === 'step').map(item => item.data.id), ['s1', 's2'])
+  assert.equal(appendUniqueEvent(events, {type: 'wait', data: {run_id: 'run-2', trace_sequence: 1}}).length, 4)
+})
+
+test('未确认的相同问题不能仅凭切换模型重新生成幂等键', () => {
+  const first = prepareRunSend(null, '问题', null, null, 'model-1')
+  assert.throws(() => prepareRunSend(first, '问题', null, null, undefined), /原模型/)
+  assert.equal(prepareRunSend(first, '问题', null, null, 'model-1'), first)
+})

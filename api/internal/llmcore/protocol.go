@@ -199,6 +199,8 @@ type LLMDelta struct {
 	// Error 表示流式读取阶段发生的协议或网络错误。
 	// 发送后 channel 会关闭，调用方应把它视为本次流失败。
 	Error string `json:"error,omitempty"`
+	// Cause 仅在进程内保留超时等可分类的错误，不进入响应或历史记录。
+	Cause error `json:"-"`
 }
 
 type ToolCallDelta struct {

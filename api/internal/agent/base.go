@@ -33,12 +33,15 @@ type BaseAgent struct {
 	memory           Memory
 	contextBuilder   *ContextBuilder
 	toolRegistry     *toolspkg.ToolRegistry
+	toolGuard        *toolOperationGuard
 	jsonParser       jsonx.JSONParser
 	eventCh          chan<- model.BaseEvent // 事件输出通道（由 Flow 注入，nil 时静默）
 	shellWatchMu     sync.Mutex
 	shellWatchCancel context.CancelFunc
 	shellWatchDone   <-chan struct{}
 }
+
+func (a *BaseAgent) setToolOperationGuard(guard *toolOperationGuard) { a.toolGuard = guard }
 
 // NewBaseAgent 创建基础 Agent
 func NewBaseAgent(name, sessionID string, agentSettings settings.AgentSettings, llm llm.LLM, tools []toolspkg.Tool) *BaseAgent {
@@ -146,7 +149,7 @@ func (a *BaseAgent) prepareLLMRequest(request *llm.LLMRequest) (*llm.LLMRequest,
 
 // 本地预算错误不会因重复提交而消失，重试可能让模型失去原始问题。
 func shouldStopLLMRetry(err error) bool {
-	return errors.Is(err, ErrContextLimitExceeded) || errors.Is(err, ErrInvalidContextPolicy) ||
+	return errors.Is(err, ErrContextLimitExceeded) || errors.Is(err, ErrInvalidContextPolicy) || errors.Is(err, ErrRunBudgetExceeded) ||
 		llmcore.IsKind(err, llmcore.KindContextLimit) || llmcore.IsNonRecoverableLLMError(err)
 }
 
@@ -267,11 +270,26 @@ func (a *BaseAgent) invokeLLM(ctx context.Context, req *llm.LLMRequest, publishD
 // invokeLLMWithEmission 与 invokeLLM 相同，但额外返回本次调用是否已经向事件流发布文本增量。
 // 总结阶段据此避免同时发送 message_delta/message_done 和重复的 message 事件。
 func (a *BaseAgent) invokeLLMWithEmission(ctx context.Context, req *llm.LLMRequest, publishDeltas bool) (*llmcore.LLMResponse, bool, error) {
+	if budget := executionBudgetFromContext(ctx); budget != nil {
+		if err := budget.beforeLLM(ctx); err != nil {
+			return nil, false, err
+		}
+	}
 	streaming, ok := a.llm.(llm.StreamingLLM)
 	if !ok {
 		resp, err := a.llm.Invoke(ctx, req)
 		if err == nil && ctx.Err() != nil {
 			return nil, false, ctx.Err()
+		}
+		if err == nil {
+			err = validateModelOutput(resp, false)
+		}
+		if err == nil && resp != nil {
+			if budget := executionBudgetFromContext(ctx); budget != nil {
+				if err = budget.addTokens(responseTokenUsage(req, resp)); err != nil {
+					return nil, false, err
+				}
+			}
 		}
 		return resp, false, err
 	}
@@ -287,7 +305,7 @@ func (a *BaseAgent) invokeLLMWithEmission(ctx context.Context, req *llm.LLMReque
 	messageID := uuid.NewString()
 	sequence := 0
 	hasText := false
-	var streamErr string
+	var streamErr error
 
 streamLoop:
 	for {
@@ -307,8 +325,11 @@ streamLoop:
 			}
 		}
 		if delta.Error != "" {
-			if streamErr == "" {
-				streamErr = delta.Error
+			if streamErr == nil {
+				streamErr = delta.Cause
+				if streamErr == nil {
+					streamErr = fmt.Errorf("%w: %s", llmcore.ErrIncompleteStream, delta.Error)
+				}
 			}
 			continue
 		}
@@ -319,8 +340,8 @@ streamLoop:
 			a.emitEvent(ctx, model.NewMessageDeltaEvent(messageID, delta.ContentText, sequence))
 		}
 	}
-	if streamErr != "" {
-		return nil, false, fmt.Errorf("LLM 流式调用失败: %s", streamErr)
+	if streamErr != nil {
+		return nil, false, fmt.Errorf("LLM 流式调用失败: %w", streamErr)
 	}
 	// ctx 取消/超时时流会被静默截断：此时 all 里只有半截内容，
 	// 不能当成完整回复合并进记忆或发给调用方。
@@ -328,13 +349,57 @@ streamLoop:
 		return nil, false, err
 	}
 	resp := llmcore.MergeDeltas(a.llm.ModelName(), all)
-	if resp == nil {
-		return nil, false, fmt.Errorf("LLM 流式响应为空")
+	if err := validateModelOutput(resp, true); err != nil {
+		return nil, false, err
 	}
-	if publishDeltas && hasText {
+	if budget := executionBudgetFromContext(ctx); budget != nil {
+		if err := budget.addTokens(responseTokenUsage(req, resp)); err != nil {
+			return nil, false, err
+		}
+	}
+	if publishDeltas && hasText && resp.FinishReason == llmcore.FinishReasonStop && strings.TrimSpace(resp.Message.ContentText) != "" {
 		a.emitEvent(ctx, model.NewMessageDoneEvent(messageID, resp.Message.ContentText, resp.FinishReason))
 	}
 	return resp, publishDeltas && hasText, nil
+}
+
+func responseTokenUsage(req *llm.LLMRequest, resp *llmcore.LLMResponse) int {
+	if resp == nil {
+		return 0
+	}
+	if resp.Usage.TotalTokens > 0 {
+		return resp.Usage.TotalTokens
+	}
+	// Provider 未返回 usage 时使用本地近似值，至少避免缺少计费字段时预算完全失效。
+	requestBytes, _ := sonic.Marshal(req)
+	responseBytes, _ := sonic.Marshal(resp.Message)
+	return approximateTokens(string(requestBytes)) + approximateTokens(string(responseBytes))
+}
+
+// validateModelOutput 在解析 JSON、执行工具或发送完成事件前拒绝截断输出。
+// 非流式适配器允许省略结束原因，流式适配器必须明确报告结束原因。
+func validateModelOutput(resp *llmcore.LLMResponse, streaming bool) error {
+	if resp == nil {
+		return llmcore.ErrIncompleteStream
+	}
+	switch resp.FinishReason {
+	case "":
+		if !streaming {
+			return nil
+		}
+		return llmcore.ErrIncompleteStream
+	case llmcore.FinishReasonStop:
+		return nil
+	case llmcore.FinishReasonToolCalls:
+		if len(resp.Message.ToolCalls) == 0 {
+			return fmt.Errorf("%w: 缺少工具调用", llmcore.ErrIncompleteStream)
+		}
+		return nil
+	case llmcore.FinishReasonLength:
+		return fmt.Errorf("%w: 达到输出长度上限", llmcore.ErrIncompleteStream)
+	default:
+		return fmt.Errorf("%w: 结束原因 %q", llmcore.ErrIncompleteStream, resp.FinishReason)
+	}
 }
 
 // ToolCallResult 工具调用结果
@@ -456,11 +521,19 @@ func (a *BaseAgent) invoke(ctx context.Context, systemPrompt, query string, publ
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
+				if budget := executionBudgetFromContext(ctx); budget != nil {
+					if err := budget.beforeTool(ctx); err != nil {
+						return nil, err
+					}
+				}
 				result, err := a.handleToolCall(ctx, tc, messages)
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
 				if err != nil {
+					if errors.Is(err, ErrToolOutcomeUnknown) || errors.Is(err, ErrToolOperationDuplicate) || errors.Is(err, ErrToolOperationRejected) {
+						return nil, err
+					}
 					logger.ErrorContext(ctx, "工具调用失败",
 						logger.String("function", tc.Function.Name),
 						logger.String("tool_call_id", tc.ID),
@@ -601,6 +674,10 @@ func (a *BaseAgent) handleToolCall(ctx context.Context, toolCall llmcore.ToolCal
 	if functionName == toolspkg.ToolNameShell {
 		arguments["session_id"] = a.sessionID
 	}
+	registered, err := a.toolGuard.begin(ctx, a.toolRegistryTool(functionName), functionName, toolCallID, arguments)
+	if err != nil {
+		return nil, err
+	}
 
 	// 发出工具调用开始事件（tool_calling），前端 SSE 实时展示调用参数
 	callingEvent := model.NewToolCallingEvent(toolCallID, functionName, arguments)
@@ -611,7 +688,6 @@ func (a *BaseAgent) handleToolCall(ctx context.Context, toolCall llmcore.ToolCal
 	// 超时后重放可能重复点击、重复执行带副作用的命令。
 	// 失败交由模型根据错误结果自行决策是否换个方式重试。
 	var result *model.ToolResult
-	var err error
 	if multiTool, ok := tool.(toolspkg.MultiFunctionTool); ok {
 		result, err = multiTool.InvokeWithName(functionName, ctx, arguments)
 	} else {
@@ -619,6 +695,9 @@ func (a *BaseAgent) handleToolCall(ctx context.Context, toolCall llmcore.ToolCal
 	}
 
 	if err != nil {
+		if guardErr := a.toolGuard.finish(ctx, registered, toolCallID, nil, err); guardErr != nil {
+			return nil, guardErr
+		}
 		logger.WarnContext(ctx, "metric.tool_call",
 			logger.String("session_id", a.sessionID),
 			logger.String("function", functionName),
@@ -637,6 +716,9 @@ func (a *BaseAgent) handleToolCall(ctx context.Context, toolCall llmcore.ToolCal
 			Arguments:    arguments,
 			Result:       model.NewToolError(err.Error()),
 		}, err
+	}
+	if guardErr := a.toolGuard.finish(ctx, registered, toolCallID, result, nil); guardErr != nil {
+		return nil, guardErr
 	}
 
 	// 发出工具调用完成事件（tool_called）
@@ -682,6 +764,11 @@ func (a *BaseAgent) handleToolCall(ctx context.Context, toolCall llmcore.ToolCal
 		Arguments:    arguments,
 		Result:       result,
 	}, nil
+}
+
+func (a *BaseAgent) toolRegistryTool(functionName string) toolspkg.Tool {
+	tool, _ := a.toolRegistry.Get(functionName)
+	return tool
 }
 
 func toolResultWaitingForUser(result *model.ToolResult) (bool, bool) {

@@ -2,11 +2,11 @@ package agent
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/Huang131/go-manus/api/internal/llm"
+	"github.com/Huang131/go-manus/api/internal/llmcore"
 	"github.com/Huang131/go-manus/api/internal/model"
 	"github.com/Huang131/go-manus/api/internal/settings"
 
@@ -63,7 +63,8 @@ func (a *ReActAgent) ExecuteStep(ctx context.Context, plan *model.Plan, step *mo
 	// 步骤执行的响应是结构化 JSON；先完整聚合后解析，避免把半截 JSON 当作用户消息展示。
 	result, err := a.InvokeWithoutStreaming(ctx, systemPrompt, prompt)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		// 模型子请求超时不代表用户取消，只有 Run 上下文失效才停止整条执行链。
+		if ctx.Err() != nil {
 			return &StepOutcome{Kind: OutcomeCancelled, Failure: err}, err
 		}
 		step.Status = model.ExecutionStatusFailed
@@ -147,6 +148,9 @@ func (a *ReActAgent) Summarize(ctx context.Context) (string, bool, error) {
 		return "", false, fmt.Errorf("LLM调用失败: %w", err)
 	}
 
+	if strings.TrimSpace(resp.Message.ContentText) == "" || len(resp.Message.ToolCalls) > 0 {
+		return "", false, fmt.Errorf("%w: 未返回有效总结正文", llmcore.ErrIncompleteStream)
+	}
 	logger.InfoContext(ctx, "ReActAgent 任务总结完成")
 	return resp.Message.ContentText, emitted, nil
 }

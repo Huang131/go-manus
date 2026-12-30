@@ -703,3 +703,55 @@ func TestRunServiceDistinguishesPersistenceFailureAndShutdown(t *testing.T) {
 		})
 	}
 }
+
+func TestRunServiceResumeKeepsEachCommittedQuestionAndAnswer(t *testing.T) {
+	ctx := context.Background()
+	store, _, first := waitingRunFixture()
+	first.Content = "哪个城市？"
+	svc := NewRunService(store)
+	_, err := svc.SubmitInput(ctx, store.run.ID, SubmitInputRequest{
+		IdempotencyKey: "reply-1", ReplyToMessageID: first.ID, Content: "杭州", Attachments: []string{"map"},
+	})
+	require.NoError(t, err)
+	second := &model.RunMessage{ID: "question-2", RunID: store.run.ID, SessionID: store.run.SessionID, Role: model.RoleAssistant, Content: "哪天？"}
+	snapshot := store.run.ExecutionSnapshot.Clone()
+	snapshot.SnapshotRevision++
+	snapshot.WaitingCheckpoint.QuestionMessageID = second.ID
+	_, err = svc.EnterWaitingInput(ctx, store.run.ID, snapshot, second)
+	require.NoError(t, err)
+
+	// 时间戳可能相同或受节点时差影响，回答必须跟随其 reply_to 指向的问题。
+	store.messages[1], store.messages[2] = store.messages[2], store.messages[1]
+	resume, err := svc.SubmitInput(ctx, store.run.ID, SubmitInputRequest{
+		IdempotencyKey: "reply-2", ReplyToMessageID: second.ID, Content: "下周一",
+	})
+	require.NoError(t, err)
+	require.Len(t, store.messages, 5)
+	var contents []string
+	for _, item := range resume.Messages {
+		contents = append(contents, item.ContentText)
+	}
+	require.Equal(t, []string{"分析报告", "哪个城市？", "杭州", "哪天？", "下周一"}, contents)
+	require.Equal(t, []string{"map"}, resume.Messages[2].Attachments)
+	resume.Messages[2].Attachments[0] = "other"
+	require.Equal(t, "map", store.messages[1].Attachments[0])
+}
+
+// 模拟 SQL 条件更新时已有新租约，更新零行。
+type leasedCancellationStore struct{ *fakeRunStore }
+
+func (s *leasedCancellationStore) TransitionStatus(context.Context, string, []model.RunStatus, model.RunStatus) (bool, error) {
+	return false, nil
+}
+
+func TestRunServiceReconcileReturnsCancellingWhileRemoteLeaseIsActive(t *testing.T) {
+	base, _, _ := waitingRunFixture()
+	lease := time.Now().Add(time.Minute)
+	base.run.Status = model.RunStatusCancelling
+	base.run.ExecutionOwner = "remote"
+	base.run.ExecutionLeaseUntil = &lease
+	run, err := NewRunService(&leasedCancellationStore{base}).ReconcileCancelling(context.Background(), base.run.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStatusCancelling, run.Status)
+	require.Equal(t, "remote", run.ExecutionOwner)
+}

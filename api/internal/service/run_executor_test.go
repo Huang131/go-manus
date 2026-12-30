@@ -1539,3 +1539,36 @@ func TestRunExecutorFencesToolAcquisitionFailure(t *testing.T) {
 		t.Fatalf("events = %v, owner = %s, fence = %d", got, store.finishedOwner, store.finishedFence)
 	}
 }
+
+func TestRunExecutorCancelDoesNotReconcileNewLeaseAfterOldHandleEnded(t *testing.T) {
+	store := &activeLeaseCancelStore{}
+	exec := NewRunExecutor(store, nil, nil)
+	handle := &RunExecutionHandle{done: make(chan struct{})}
+	handle.setResult(nil)
+	// Cancel 取得旧句柄后，等待中的 Run 在另一个实例恢复并领取了新租约。
+	exec.control["run-1"] = &runControl{handle: handle, phase: runControlWaitingPersisted}
+	run, err := exec.Cancel(context.Background(), "run-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Status != model.RunStatusCancelling || store.reconciled {
+		t.Fatalf("old handle ended, but remote lease is active: status=%s reconciled=%v", run.Status, store.reconciled)
+	}
+}
+
+func TestRunExecutorCancelWhilePublishingCommittedWait(t *testing.T) {
+	store := &executorStoreStub{}
+	exec := NewRunExecutor(store, nil, nil)
+	// waiting_input 写入后已释放执行权，旧句柄仅剩通知工作，不再执行终态写回。
+	exec.control["run-1"] = &runControl{
+		handle: &RunExecutionHandle{done: make(chan struct{})},
+		phase:  runControlWaitingPersisted, cancel: func() {},
+	}
+	run, err := exec.Cancel(context.Background(), "run-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Status != model.RunStatusCancelled {
+		t.Fatalf("cancelling committed wait returned %s, want cancelled", run.Status)
+	}
+}

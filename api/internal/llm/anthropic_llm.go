@@ -395,11 +395,11 @@ func (c *AnthropicClient) Stream(ctx context.Context, req *LLMRequest) (<-chan l
 	deltas := make(chan llmcore.LLMDelta)
 	// cancel 不能在 Stream 返回时触发：流由 reader goroutine 异步消费，
 	// 由它在结束时负责释放（含整体截止定时器）。
-	go c.readAnthropicStream(streamCtx, resp.Body, deltas, cancelStream)
+	go c.readAnthropicStream(ctx, streamCtx, resp.Body, deltas, cancelStream)
 	return deltas, nil
 }
 
-func (c *AnthropicClient) readAnthropicStream(ctx context.Context, body io.ReadCloser, deltas chan<- llmcore.LLMDelta, cancel context.CancelFunc) {
+func (c *AnthropicClient) readAnthropicStream(parent, ctx context.Context, body io.ReadCloser, deltas chan<- llmcore.LLMDelta, cancel context.CancelFunc) {
 	defer cancel()
 	defer close(deltas)
 	defer body.Close()
@@ -408,6 +408,9 @@ func (c *AnthropicClient) readAnthropicStream(ctx context.Context, body io.ReadC
 	inputTokens := 0
 	currentEventType := ""
 
+	// 记录模型返回的结束原因。网关可能在正文后直接关闭 HTTP 响应。
+	finished := false
+	var decodeErr error
 	err := sse.ParseWithContext(ctx, body, sse.DefaultConfig, func(ctx context.Context, frame sse.Frame) bool {
 		// 保存事件类型
 		if frame.Event != "" {
@@ -422,14 +425,17 @@ func (c *AnthropicClient) readAnthropicStream(ctx context.Context, body io.ReadC
 		// 解析 JSON
 		var event anthropicStreamEvent
 		if err := sonic.Unmarshal(frame.Data, &event); err != nil {
-			sendStreamDelta(ctx, deltas, llmcore.LLMDelta{Error: fmt.Sprintf("decode anthropic stream: %v", err)})
+			decodeErr = fmt.Errorf("decode anthropic stream: %w", err)
 			return false
 		}
 
 		delta := llmcore.LLMDelta{}
 		switch currentEventType {
 		case anthropicEventError:
-			delta.Error = event.Error.Message
+			decodeErr = fmt.Errorf("anthropic stream: %s", event.Error.Message)
+			return false
+		case "message_stop":
+			return false
 		case anthropicEventMessageStart:
 			// 记录 prompt token 总量，供 message_delta 组装完整 usage
 			inputTokens = event.Message.Usage.InputTokens
@@ -470,6 +476,7 @@ func (c *AnthropicClient) readAnthropicStream(ctx context.Context, body io.ReadC
 			}
 		case anthropicEventMessageDelta:
 			delta.FinishReason = normalizeAnthropicStopReason(event.Delta.StopReason)
+			finished = finished || delta.FinishReason != ""
 			if event.Usage != nil {
 				delta.Usage = &llmcore.Usage{
 					PromptTokens:     inputTokens,
@@ -482,11 +489,6 @@ func (c *AnthropicClient) readAnthropicStream(ctx context.Context, body io.ReadC
 		// 清空事件类型，防止跨行污染
 		currentEventType = ""
 
-		if delta.Error != "" {
-			_ = sendStreamDelta(ctx, deltas, delta)
-			return false
-		}
-
 		// 跳过无意义增量（如 message_start）
 		if delta.ContentText == "" && delta.Reasoning == "" && len(delta.ReasoningBlocks) == 0 && len(delta.ToolCalls) == 0 && delta.FinishReason == "" && delta.Usage == nil {
 			return true
@@ -496,10 +498,7 @@ func (c *AnthropicClient) readAnthropicStream(ctx context.Context, body io.ReadC
 		return sendStreamDelta(ctx, deltas, delta)
 	})
 
-	// context 已取消时下游早已收不到错误，静默退出即可，其余错误才上报。
-	if err != nil && !errors.Is(err, context.Canceled) {
-		sendStreamDelta(ctx, deltas, llmcore.LLMDelta{Error: fmt.Sprintf("read anthropic stream: %v", err)})
-	}
+	reportStreamFailure(parent, ctx, deltas, finished, errors.Join(decodeErr, err))
 }
 
 // 将 llmcore 消息列表转为 Anthropic wire 格式。

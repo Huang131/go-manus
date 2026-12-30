@@ -100,16 +100,20 @@ func (s *DefaultFileService) UploadFile(ctx context.Context, sessionID, filename
 	}
 
 	if err := s.repo.Create(ctx, file); err != nil {
-		// (session_id, sha256) 唯一索引命中 = 并发上传同内容：复用既有记录
-		if existing, hashErr := s.repo.GetBySessionAndHash(ctx, sessionID, contentHash); hashErr == nil && existing != nil {
-			_ = s.storage.Delete(ctx, key)
-			return existing, nil
+		// INSERT 已经提交也可能丢失响应。回查同一对象时，绝不能清理它。
+		existing, lookupErr := s.repo.GetBySessionAndHash(ctx, sessionID, contentHash)
+		if lookupErr == nil && existing != nil {
+			if existing.ID == file.ID && existing.Key == key {
+				return existing, nil
+			}
+			if existing.ID != file.ID && existing.Key != key && repository.IsDuplicateFileContent(err) {
+				if cleanupErr := s.storage.Delete(ctx, key); cleanupErr != nil {
+					logger.Warn("清理重复上传对象失败", logger.String("key", key), logger.Err(cleanupErr))
+				}
+				return existing, nil
+			}
 		}
-		if cleanupErr := s.storage.Delete(ctx, key); cleanupErr != nil {
-			logger.Warn("清理文件上传孤儿对象失败",
-				logger.String("key", key),
-				logger.Err(cleanupErr))
-		}
+		logger.Warn("文件记录写入结果未确认，保留上传对象待核对", logger.String("key", key), logger.Err(err))
 		return nil, err
 	}
 
@@ -177,20 +181,22 @@ func (s *DefaultFileService) DeleteFile(ctx context.Context, id string) error {
 		return apperr.NotFound("文件不存在")
 	}
 
-	// 先删 DB 记录再删对象：DB 失败时对象还在（仅存储成本泄漏，可由
-	// bucket 生命周期策略兜底）；反过来先删对象会让记录指向已删对象，
-	// 之后每次下载必然 404/500。
+	// 仓储原子删除元数据并登记待删 Key。快速路径失败时保留任务，等待定时器重试。
 	if err := s.repo.Delete(ctx, id); err != nil {
 		return err
 	}
-	if s.storage != nil {
-		if err := s.storage.Delete(ctx, file.Key); err != nil {
-			// 记录已删、对象残留：孤儿对象不影响用户，记录告警便于对账
-			logger.Warn("删除存储对象失败（记录已删，孤儿对象待对账）",
-				logger.String("file_id", id),
-				logger.String("key", file.Key),
-				logger.Err(err))
-		}
+	if s.storage != nil && file.Key != "" {
+		deleteQueuedObject(ctx, s.repo, s.storage, file.Key)
 	}
 	return nil
+}
+
+func deleteQueuedObject(ctx context.Context, repo repository.FileRepository, storage FileStorage, key string) {
+	if err := storage.Delete(ctx, key); err != nil {
+		logger.Warn("对象删除失败，等待重试", logger.String("key", key), logger.Err(err))
+		return
+	}
+	if err := repo.AckObjectDelete(ctx, key); err != nil {
+		logger.Warn("确认对象删除失败，等待重试", logger.String("key", key), logger.Err(err))
+	}
 }

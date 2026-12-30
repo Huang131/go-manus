@@ -33,6 +33,23 @@ type PlannerReActFlow struct {
 
 	planner *PlannerAgent
 	react   *ReActAgent
+	budget  *executionBudget
+}
+
+// setExecutionBudget 注入一次 Run 共享的累计预算。Planner、ReAct 和总结共用同一计数器。
+func (f *PlannerReActFlow) setExecutionBudget(budget *executionBudget) { f.budget = budget }
+
+func (f *PlannerReActFlow) SetToolOperationLedger(ledger ToolOperationLedger, runID, owner string, fence int64) {
+	guard := newToolOperationGuard(ledger, runID, owner, fence)
+	f.planner.setToolOperationGuard(guard)
+	f.react.setToolOperationGuard(guard)
+}
+
+func (f *PlannerReActFlow) BudgetSnapshot() model.RunExecutionBudget {
+	if f.budget == nil {
+		return model.RunExecutionBudget{}
+	}
+	return f.budget.snapshot()
 }
 
 // NewPlannerReActFlow 创建规划与执行流
@@ -144,6 +161,7 @@ func (f *PlannerReActFlow) planSnapshot() *model.Plan {
 
 // Invoke 运行流，返回事件流
 func (f *PlannerReActFlow) Invoke(ctx context.Context, input *TaskInput) <-chan model.BaseEvent {
+	ctx = withExecutionBudget(ctx, f.budget)
 	ch := make(chan model.BaseEvent, 100)
 
 	// 注入事件通道，让 agent 层工具调用事件（tool_calling/tool_called）进入事件流。
@@ -342,7 +360,10 @@ func (f *PlannerReActFlow) handleExecuting(ctx context.Context, input *TaskInput
 		if !f.emitEvent(ctx, ch, model.NewStepEvent(*step, model.StepEventStatusFailed)) {
 			return true
 		}
-		if llmcore.IsNonRecoverableLLMError(err) {
+		// 模型重试已耗尽，保留原始错误链，避免后续总结把超时或截断覆盖成普通步骤错误。
+		if errors.Is(err, ErrRunBudgetExceeded) || errors.Is(err, ErrToolOutcomeUnknown) || errors.Is(err, ErrToolOperationDuplicate) || errors.Is(err, ErrToolOperationRejected) ||
+			llmcore.IsNonRecoverableLLMError(err) || llmcore.IsKind(err, llmcore.KindTimeout) ||
+			errors.Is(err, context.DeadlineExceeded) || errors.Is(err, llmcore.ErrIncompleteStream) {
 			if !f.emitEvent(ctx, ch, model.NewErrorEvent(err.Error())) {
 				return true
 			}

@@ -264,3 +264,30 @@ func TestFileRepo_ListBySessionID(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, files, 3)
 }
+
+func TestFileDeleteQueuesObjectAtomically(t *testing.T) {
+	ctx := context.Background()
+	repo := testFileRepo(t)
+	file := &model.File{ID: uuid.NewString(), SessionID: createSessionForTest(t), Key: uuid.NewString(), CreatedAt: time.Now()}
+	defer CleanupSession(t, file.SessionID)
+	require.NoError(t, repo.Create(ctx, file))
+	defer testDB.Pool.Exec(ctx, "DELETE FROM pending_object_deletes WHERE object_key=$1", file.Key)
+	count := func() int {
+		var n int
+		require.NoError(t, testDB.Pool.QueryRow(ctx, "SELECT COUNT(*) FROM pending_object_deletes WHERE object_key=$1", file.Key).Scan(&n))
+		return n
+	}
+	err := repo.WithTx(ctx, func(tx repository.FileRepository) error {
+		if err := tx.Delete(ctx, file.ID); err != nil {
+			return err
+		}
+		return context.Canceled
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, count())
+	got, err := repo.GetByID(ctx, file.ID)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.NoError(t, repo.Delete(ctx, file.ID))
+	require.Equal(t, 1, count())
+}
