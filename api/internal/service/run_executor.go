@@ -119,7 +119,7 @@ type RunExecutionStore interface {
 // RunExecutionLeaseStore 是 PostgreSQL 执行租约的可选扩展。
 // 保留可选边界，便于纯生命周期单测继续使用轻量存储替身。
 type RunExecutionLeaseStore interface {
-	ClaimExecution(ctx context.Context, runID, owner string, leaseTTL time.Duration) (*model.Run, bool, error)
+	ClaimExecution(ctx context.Context, target model.ExecutionTarget, owner string, leaseTTL time.Duration) (*model.Run, bool, error)
 	RenewExecution(ctx context.Context, runID, owner string, fence int64, leaseTTL time.Duration) (bool, error)
 	ReleaseExecution(ctx context.Context, runID, owner string, fence int64) (bool, error)
 	SaveWaitingInputWithLease(ctx context.Context, runID string, snapshot model.RunExecutionSnapshot, question *model.RunMessage, owner string, fence int64) error
@@ -176,6 +176,7 @@ type RunExecutor struct {
 	engine           RunExecutionEngine
 	publisher        RunEventPublisher
 	attachmentReader toolspkg.AttachmentReader
+	artifactFiles    FileService
 	// persistenceTimeout 限制每次独立持久化或收敛尝试的最长时间。
 	persistenceTimeout time.Duration
 	leaseTTL           time.Duration
@@ -195,6 +196,7 @@ const (
 )
 
 type runControl struct {
+	target          model.ExecutionTarget
 	handle          *RunExecutionHandle
 	cancel          context.CancelFunc
 	interrupt       context.CancelCauseFunc
@@ -260,7 +262,7 @@ func (e *RunExecutor) SetAttachmentReader(reader toolspkg.AttachmentReader) {
 }
 
 // Start 先登记控制句柄，再启动 Run；同一进程内同一 Run 不重复执行。
-func (e *RunExecutor) Start(ctx context.Context, runID string, messages []llmcore.Message, attachmentContexts ...[]attachment.FileContext) (*RunExecutionHandle, error) {
+func (e *RunExecutor) Start(ctx context.Context, target model.ExecutionTarget, messages []llmcore.Message, attachmentContexts ...[]attachment.FileContext) (*RunExecutionHandle, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -269,6 +271,7 @@ func (e *RunExecutor) Start(ctx context.Context, runID string, messages []llmcor
 	}
 
 	var cancel context.CancelFunc
+	runID := target.RunID
 	var control *runControl
 	var handle *RunExecutionHandle
 	for {
@@ -281,7 +284,13 @@ func (e *RunExecutor) Start(ctx context.Context, runID string, messages []llmcor
 			phase := existing.currentPhase()
 			handle := existing.handle
 			e.mu.Unlock()
-			if phase != runControlWaitingPersisting && phase != runControlWaitingPersisted {
+			// 更早的调用不能等当前轮执行完，也不能把当前轮的句柄当成本轮已启动。
+			if target.Fence < existing.target.Fence || target.SnapshotRevision < existing.target.SnapshotRevision {
+				missed := &RunExecutionHandle{done: make(chan struct{}), claimPending: true}
+				missed.setResult(nil)
+				return missed, nil
+			}
+			if target == existing.target && phase != runControlWaitingPersisting && phase != runControlWaitingPersisted {
 				// 同一 Run 的普通创建/恢复请求可能因客户端重试并发到达；
 				// 首个执行负责状态迁移和工具装配，后续请求复用其句柄。
 				return handle, nil
@@ -301,13 +310,13 @@ func (e *RunExecutor) Start(ctx context.Context, runID string, messages []llmcor
 		cancel = func() { interrupt(context.Canceled) }
 		ctx = runContext
 		handle = &RunExecutionHandle{done: make(chan struct{}), claimPending: true}
-		control = &runControl{handle: handle, cancel: cancel, interrupt: interrupt, phase: runControlRunning}
+		control = &runControl{target: target, handle: handle, cancel: cancel, interrupt: interrupt, phase: runControlRunning}
 		e.control[runID] = control
 		e.mu.Unlock()
 		break
 	}
 
-	run, leaseManaged, err := e.claimExecution(ctx, runID, control)
+	run, leaseManaged, err := e.claimExecution(ctx, target, control)
 	if errors.Is(err, errExecutionLeaseNotAcquired) {
 		// 未领取也可能意味着任务已被取消。应用层会读取数据库状态。
 		e.removeControl(runID, control)
@@ -422,12 +431,12 @@ func (e *RunExecutor) Start(ctx context.Context, runID string, messages []llmcor
 	return handle, nil
 }
 
-func (e *RunExecutor) claimExecution(ctx context.Context, runID string, control *runControl) (*model.Run, bool, error) {
+func (e *RunExecutor) claimExecution(ctx context.Context, target model.ExecutionTarget, control *runControl) (*model.Run, bool, error) {
 	leaseStore, ok := e.store.(RunExecutionLeaseStore)
 	if !ok {
 		return nil, false, nil
 	}
-	run, claimed, err := leaseStore.ClaimExecution(ctx, runID, e.ownerID, e.leaseTTL)
+	run, claimed, err := leaseStore.ClaimExecution(ctx, target, e.ownerID, e.leaseTTL)
 	if errors.Is(err, ErrExecutionLeaseUnsupported) {
 		return nil, false, nil
 	}
@@ -524,9 +533,13 @@ func (e *RunExecutor) execute(ctx context.Context, cancel context.CancelFunc, ru
 			tools = append(tools, toolspkg.NewAttachmentTool(e.attachmentReader, run.SessionID, ids))
 		}
 	}
+	publisher := e.publisher
+	if publisher != nil && e.artifactFiles != nil {
+		publisher = &artifactPublisher{sessionID: run.SessionID, files: e.artifactFiles, next: publisher}
+	}
 	result, err := e.executeEngine(ctx, RunExecutionInput{
 		RunID: run.ID, SessionID: run.SessionID, Settings: run.SettingsSnapshot, Snapshot: run.ExecutionSnapshot,
-		Messages: append([]llmcore.Message(nil), messages...), Tools: tools, AttachmentContexts: attachmentContexts, EventPublisher: e.publisher,
+		Messages: append([]llmcore.Message(nil), messages...), Tools: tools, AttachmentContexts: attachmentContexts, EventPublisher: publisher,
 		ExecutionOwner: control.owner, ExecutionFence: control.fence,
 	})
 	// Engine 已经退出后才释放外部工具连接，避免 in-flight 调用使用已关闭资源。
@@ -563,14 +576,14 @@ func (e *RunExecutor) completeExecution(ctx context.Context, run *model.Run, res
 	persistErr = e.persistResult(persistenceCtx, run, result, err, control)
 	if errors.Is(persistErr, ErrExecutionCancelRequested) {
 		// 取消在 Engine 返回后抢先落库，仍由当前租约持有者带 fence 写回取消。
-		result = RunExecutionResult{Kind: RunExecutionCancelled, Snapshot: run.ExecutionSnapshot, Error: context.Canceled}
+		result = RunExecutionResult{Kind: RunExecutionCancelled, Snapshot: snapshotWithSpend(run.ExecutionSnapshot, result.Snapshot.Budget), Error: context.Canceled}
 		persistErr = e.finishExecution(persistenceCtx, run.ID, result, control)
 	}
 	if persistErr != nil {
 		if !errors.Is(persistErr, ErrExecutionLeaseLost) {
 			logger.Warn("执行结果写入失败", logger.String("run_id", run.ID), logger.Err(persistErr))
 			persistenceCancel()
-			e.reconcileAfterPersistenceFailure(ctx, run, control)
+			e.reconcileAfterPersistenceFailure(ctx, run, control, result.Snapshot.Budget)
 		}
 		return
 	}
@@ -662,7 +675,7 @@ func (e *RunExecutor) newPersistenceContext(parent context.Context) (context.Con
 }
 
 // reconcileAfterPersistenceFailure 用独立超时写入最小失败结果，避免把数据库故障伪装成用户取消。
-func (e *RunExecutor) reconcileAfterPersistenceFailure(parent context.Context, run *model.Run, control *runControl) {
+func (e *RunExecutor) reconcileAfterPersistenceFailure(parent context.Context, run *model.Run, control *runControl, spend model.RunExecutionBudget) {
 	ctx, cancel := e.newPersistenceContext(parent)
 	defer cancel()
 	if control.owner == "" && errors.Is(context.Cause(parent), context.Canceled) {
@@ -671,10 +684,10 @@ func (e *RunExecutor) reconcileAfterPersistenceFailure(parent context.Context, r
 			return
 		}
 	}
-	failed := RunExecutionResult{Kind: RunExecutionFailed, Error: ErrRunPersistence, Snapshot: run.ExecutionSnapshot}
+	failed := RunExecutionResult{Kind: RunExecutionFailed, Error: ErrRunPersistence, Snapshot: snapshotWithSpend(run.ExecutionSnapshot, spend)}
 	err := e.finishExecution(ctx, run.ID, failed, control)
 	if errors.Is(err, ErrExecutionCancelRequested) {
-		err = e.finishExecution(ctx, run.ID, RunExecutionResult{Kind: RunExecutionCancelled, Snapshot: run.ExecutionSnapshot, Error: context.Canceled}, control)
+		err = e.finishExecution(ctx, run.ID, RunExecutionResult{Kind: RunExecutionCancelled, Snapshot: failed.Snapshot, Error: context.Canceled}, control)
 	}
 	if err != nil && !errors.Is(err, ErrExecutionLeaseLost) {
 		logger.Warn("执行失败状态写入失败", logger.String("run_id", run.ID), logger.Err(err))
@@ -694,6 +707,19 @@ func isTerminalExecution(result RunExecutionResult, engineErr error) bool {
 	}
 }
 
+// 终止执行时只接收累计消耗。迟到的正文与计划不再生效，旧轮次用量也不能重复相加。
+func snapshotWithSpend(base model.RunExecutionSnapshot, spent model.RunExecutionBudget) model.RunExecutionSnapshot {
+	b := &base.Budget
+	b.LLMCalls = max(b.LLMCalls, spent.LLMCalls)
+	b.ToolCalls = max(b.ToolCalls, spent.ToolCalls)
+	b.TotalTokens = max(b.TotalTokens, spent.TotalTokens)
+	b.ElapsedMilliseconds = max(b.ElapsedMilliseconds, spent.ElapsedMilliseconds)
+	if spent.StartedAt != nil {
+		b.StartedAt = spent.StartedAt
+	}
+	return base
+}
+
 func (e *RunExecutor) executeEngine(ctx context.Context, input RunExecutionInput) (result RunExecutionResult, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -703,23 +729,23 @@ func (e *RunExecutor) executeEngine(ctx context.Context, input RunExecutionInput
 	}()
 	result, err = e.engine.Execute(ctx, input)
 	if errors.Is(context.Cause(ctx), errExecutorShutdown) {
-		return interruptedResult(input.Snapshot), nil
+		return interruptedResult(snapshotWithSpend(input.Snapshot, result.Snapshot.Budget)), nil
 	}
 	if ctx.Err() != nil {
-		return RunExecutionResult{Kind: RunExecutionCancelled, Error: ctx.Err(), Snapshot: input.Snapshot}, nil
+		return RunExecutionResult{Kind: RunExecutionCancelled, Error: ctx.Err(), Snapshot: snapshotWithSpend(input.Snapshot, result.Snapshot.Budget)}, nil
 	}
 	if err != nil {
-		return RunExecutionResult{Kind: RunExecutionFailed, Error: err}, nil
+		return RunExecutionResult{Kind: RunExecutionFailed, Error: err, Snapshot: snapshotWithSpend(input.Snapshot, result.Snapshot.Budget)}, nil
 	}
 	if result.Kind == "" {
-		return RunExecutionResult{Kind: RunExecutionFailed, Error: errors.New("engine returned empty result kind")}, nil
+		return RunExecutionResult{Kind: RunExecutionFailed, Error: errors.New("engine returned empty result kind"), Snapshot: snapshotWithSpend(input.Snapshot, result.Snapshot.Budget)}, nil
 	}
 	return result, nil
 }
 
 func (e *RunExecutor) persistResult(ctx context.Context, run *model.Run, result RunExecutionResult, engineErr error, control *runControl) error {
 	if engineErr != nil {
-		result = RunExecutionResult{Kind: RunExecutionFailed, Error: engineErr}
+		result = RunExecutionResult{Kind: RunExecutionFailed, Error: engineErr, Snapshot: snapshotWithSpend(run.ExecutionSnapshot, result.Snapshot.Budget)}
 	}
 	switch result.Kind {
 	case RunExecutionWaitingInput:

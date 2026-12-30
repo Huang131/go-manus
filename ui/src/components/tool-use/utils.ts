@@ -136,7 +136,7 @@ export function getFriendlyToolLabel(data: ToolEvent | null | undefined): string
       case 'browser_scroll_down':
         return '正在向下滚动页面'
       case 'screenshot':
-        return '正在截图'
+        return data.status === 'called' ? '页面截图' : '正在截图'
       case 'console_exec':
       case 'browser_console_exec':
         return '正在执行控制台脚本'

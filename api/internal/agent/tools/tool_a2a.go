@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
@@ -176,11 +177,25 @@ func (t *A2ATool) callAgent(ctx context.Context, params map[string]interface{}) 
 		logger.ErrorContext(ctx, "调用远程 Agent 失败",
 			logger.String("agent_id", agentID),
 			logger.Err(err))
-		return model.NewToolError(err.Error()), nil
+		if errors.Is(err, a2a.ErrNotDispatched) {
+			return model.NewToolError(err.Error()), nil
+		}
+		// 远程 Agent 可能已经执行。保留 Go 错误，让副作用守卫停止自动重试。
+		return nil, fmt.Errorf("远程 Agent %s 调用结果无法确认: %w", agentID, err)
 	}
 
-	// 提取响应文本
 	responseText := result.ExtractText()
+	if remote := result.Task; remote != nil && !remote.Completed() {
+		message := fmt.Sprintf("远程 Agent %s 的任务 %s 状态为 %s", agentID, remote.ID, remote.Status.State)
+		if responseText != "" {
+			message += "，" + responseText
+		}
+		if !remote.Terminal() {
+			// 目前不能向原任务补充输入或授权，再次 message/send 会新建任务。
+			return nil, fmt.Errorf("%s。请核实原任务，避免重复提交", message)
+		}
+		return model.NewToolError(message), nil
+	}
 	if responseText == "" {
 		responseText = "调用成功，但无返回内容"
 	}

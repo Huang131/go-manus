@@ -129,7 +129,7 @@ func TestRunRepo_ClaimExecutionUsesSingleOwnerAndFence(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, inserted)
 
-	first, claimed, err := leaseRepo.ClaimExecution(ctx, run.ID, "instance-a", 30*time.Second)
+	first, claimed, err := leaseRepo.ClaimExecution(ctx, run.ExecutionTarget(), "instance-a", 30*time.Second)
 	require.NoError(t, err)
 	require.True(t, claimed)
 	require.NotNil(t, first)
@@ -137,14 +137,22 @@ func TestRunRepo_ClaimExecutionUsesSingleOwnerAndFence(t *testing.T) {
 	assert.Equal(t, "instance-a", first.ExecutionOwner)
 	assert.Positive(t, first.ExecutionFence)
 
-	second, claimed, err := leaseRepo.ClaimExecution(ctx, run.ID, "instance-b", 30*time.Second)
+	second, claimed, err := leaseRepo.ClaimExecution(ctx, first.ExecutionTarget(), "instance-b", 30*time.Second)
 	require.NoError(t, err)
 	assert.False(t, claimed)
 	assert.Nil(t, second)
 
 	_, err = testDB.Pool.Exec(ctx, `UPDATE runs SET execution_lease_until = CURRENT_TIMESTAMP(6) - INTERVAL '1 second' WHERE id = $1`, run.ID)
 	require.NoError(t, err)
-	third, claimed, err := leaseRepo.ClaimExecution(ctx, run.ID, "instance-b", 30*time.Second)
+	_, claimed, err = leaseRepo.ClaimExecution(ctx, run.ExecutionTarget(), "late-create", 30*time.Second)
+	require.NoError(t, err)
+	require.False(t, claimed)
+	staleFence := first.ExecutionTarget()
+	staleFence.Fence--
+	_, claimed, err = leaseRepo.ClaimExecution(ctx, staleFence, "late-retry", 30*time.Second)
+	require.NoError(t, err)
+	require.False(t, claimed)
+	third, claimed, err := leaseRepo.ClaimExecution(ctx, first.ExecutionTarget(), "instance-b", 30*time.Second)
 	require.NoError(t, err)
 	require.True(t, claimed)
 	require.NotNil(t, third)
@@ -163,7 +171,7 @@ func TestRunRepo_ConcurrentRecoveryClaimsExpiredRunOnce(t *testing.T) {
 	_, inserted, err := repo.CreateWithInitialMessage(ctx, run, initialRunMessage(run))
 	require.NoError(t, err)
 	require.True(t, inserted)
-	_, claimed, err := repo.(repository.ExecutionLeaseRepository).ClaimExecution(ctx, run.ID, "previous-owner", 30*time.Second)
+	_, claimed, err := repo.(repository.ExecutionLeaseRepository).ClaimExecution(ctx, run.ExecutionTarget(), "previous-owner", 30*time.Second)
 	require.NoError(t, err)
 	require.True(t, claimed)
 	_, err = testDB.Pool.Exec(ctx, `
@@ -205,7 +213,7 @@ func TestRunRepo_RenewExecutionSignalsCrossInstanceCancellation(t *testing.T) {
 	_, inserted, err := repo.CreateWithInitialMessage(ctx, run, initialRunMessage(run))
 	require.NoError(t, err)
 	require.True(t, inserted)
-	claimedRun, claimed, err := leaseRepo.ClaimExecution(ctx, run.ID, "owner-a", 30*time.Second)
+	claimedRun, claimed, err := leaseRepo.ClaimExecution(ctx, run.ExecutionTarget(), "owner-a", 30*time.Second)
 	require.NoError(t, err)
 	require.True(t, claimed)
 	leaseBeforeCancel := *claimedRun.ExecutionLeaseUntil
@@ -365,7 +373,7 @@ func TestRunRepoRecoverStaleRunsAfterRestart(t *testing.T) {
 	_, inserted, err = repo.CreateWithInitialMessage(ctx, leasedRun, initialRunMessage(leasedRun))
 	require.NoError(t, err)
 	require.True(t, inserted)
-	_, claimed, err := leaseRepo.ClaimExecution(ctx, leasedRun.ID, "other-instance", 30*time.Second)
+	_, claimed, err := leaseRepo.ClaimExecution(ctx, leasedRun.ExecutionTarget(), "other-instance", 30*time.Second)
 	require.NoError(t, err)
 	require.True(t, claimed)
 	stats, err = repo.RecoverStaleRuns(ctx)
@@ -405,7 +413,18 @@ func TestRunRepo_RecoveryScanLeavesRecentlyResumedRunClaimable(t *testing.T) {
 	require.NotNil(t, current)
 	assert.Equal(t, model.RunStatusRunning, current.Status)
 
-	claimedRun, claimed, err := leaseRepo.ClaimExecution(ctx, run.ID, "resume-owner", 30*time.Second)
+	// 迟到的首轮请求只携带原始消息，不得领取已经提交回答的这一轮。
+	_, stale, err := leaseRepo.ClaimExecution(ctx, run.ExecutionTarget(), "late-create", 30*time.Second)
+	require.NoError(t, err)
+	require.False(t, stale, "delayed create must not consume a resumed checkpoint")
+
+	oldAnswer := current.ExecutionTarget()
+	oldAnswer.SnapshotRevision--
+	_, stale, err = leaseRepo.ClaimExecution(ctx, oldAnswer, "old-answer", 30*time.Second)
+	require.NoError(t, err)
+	require.False(t, stale)
+
+	claimedRun, claimed, err := leaseRepo.ClaimExecution(ctx, current.ExecutionTarget(), "resume-owner", 30*time.Second)
 	require.NoError(t, err)
 	require.True(t, claimed)
 	assert.Equal(t, model.RunStatusRunning, claimedRun.Status)
@@ -909,7 +928,7 @@ func TestRunRepo_UnownedCancelWaitsForLeaseExpiry(t *testing.T) {
 	run := newRunForTest(sessionID, uuid.NewString())
 	_, _, err := repo.CreateWithInitialMessage(ctx, run, initialRunMessage(run))
 	require.NoError(t, err)
-	leased, claimed, err := repo.(repository.ExecutionLeaseRepository).ClaimExecution(ctx, run.ID, "remote", time.Minute)
+	leased, claimed, err := repo.(repository.ExecutionLeaseRepository).ClaimExecution(ctx, run.ExecutionTarget(), "remote", time.Minute)
 	require.NoError(t, err)
 	require.True(t, claimed)
 	changed, err := repo.TransitionStatus(ctx, run.ID, []model.RunStatus{model.RunStatusRunning}, model.RunStatusCancelling)

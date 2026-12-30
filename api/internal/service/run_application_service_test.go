@@ -112,9 +112,9 @@ type applicationExecutorStub struct {
 	cancelledRun    string
 }
 
-func (s *applicationExecutorStub) Start(_ context.Context, runID string, messages []llmcore.Message, contexts ...[]attachment.FileContext) (*RunExecutionHandle, error) {
+func (s *applicationExecutorStub) Start(_ context.Context, target model.ExecutionTarget, messages []llmcore.Message, contexts ...[]attachment.FileContext) (*RunExecutionHandle, error) {
 	s.startCalls++
-	s.startedRun = runID
+	s.startedRun = target.RunID
 	s.startedMessages = append([]llmcore.Message(nil), messages...)
 	if len(contexts) > 0 {
 		s.contexts = append([]attachment.FileContext(nil), contexts[0]...)
@@ -554,7 +554,7 @@ type cancelledAtClaimStore struct {
 	app *applicationRunStoreStub
 }
 
-func (s *cancelledAtClaimStore) ClaimExecution(context.Context, string, string, time.Duration) (*model.Run, bool, error) {
+func (s *cancelledAtClaimStore) ClaimExecution(context.Context, model.ExecutionTarget, string, time.Duration) (*model.Run, bool, error) {
 	actual := *s.app.run
 	actual.Status = model.RunStatusCancelled
 	s.app.run = &actual
@@ -595,7 +595,7 @@ func TestRunApplicationDuringClaimReturnsPersistedStatus(t *testing.T) {
 	exec := NewRunExecutor(worker, &executorToolProviderStub{}, &executorEngineStub{})
 	app := NewRunApplicationService(store, nil, exec, sessionLookupStub{session: &model.Session{ID: "s"}}, nil, nil, nil, "hash")
 	first := make(chan error, 1)
-	go func() { _, err := exec.Start(context.Background(), "run-1", nil); first <- err }()
+	go func() { _, err := exec.Start(context.Background(), pendingTarget("run-1"), nil); first <- err }()
 	<-worker.started
 	result, err := app.Create(context.Background(), CreateApplicationRunInput{SessionID: "s", IdempotencyKey: "create", Content: "分析"})
 	close(worker.release)

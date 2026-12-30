@@ -69,7 +69,7 @@ type runTraceEventStore interface {
 }
 
 type runApplicationExecutor interface {
-	Start(ctx context.Context, runID string, messages []llmcore.Message, contexts ...[]attachment.FileContext) (*RunExecutionHandle, error)
+	Start(ctx context.Context, target model.ExecutionTarget, messages []llmcore.Message, contexts ...[]attachment.FileContext) (*RunExecutionHandle, error)
 	Cancel(ctx context.Context, runID string) (*model.Run, error)
 }
 
@@ -457,7 +457,7 @@ func (s *defaultRunApplicationService) startExecution(
 	messages []llmcore.Message,
 	contexts []attachment.FileContext,
 ) (*ApplicationRun, error) {
-	handle, err := s.executor.Start(context.WithoutCancel(ctx), run.ID, messages, contexts)
+	handle, err := s.executor.Start(context.WithoutCancel(ctx), run.ExecutionTarget(), messages, contexts)
 	if err != nil {
 		return nil, err
 	}

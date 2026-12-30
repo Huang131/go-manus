@@ -107,8 +107,16 @@ func (s *DefaultFileService) UploadFile(ctx context.Context, sessionID, filename
 				return existing, nil
 			}
 			if existing.ID != file.ID && existing.Key != key && repository.IsDuplicateFileContent(err) {
-				if cleanupErr := s.storage.Delete(ctx, key); cleanupErr != nil {
-					logger.Warn("清理重复上传对象失败", logger.String("key", key), logger.Err(cleanupErr))
+				// 此对象没有对应的 files 行，先登记，避免删除失败后清理器找不到它。
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				if queueErr := s.repo.EnqueueObjectDelete(cleanupCtx, key); queueErr != nil {
+					logger.Warn("登记重复对象清理失败", logger.String("key", key), logger.Err(queueErr))
+					if deleteErr := s.storage.Delete(cleanupCtx, key); deleteErr != nil {
+						logger.Warn("重复对象需人工核对", logger.String("key", key), logger.Err(deleteErr))
+					}
+				} else {
+					deleteQueuedObject(cleanupCtx, s.repo, s.storage, key)
 				}
 				return existing, nil
 			}

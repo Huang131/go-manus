@@ -17,7 +17,7 @@ import {
   eventsToTimeline,
   getLatestPlanFromEvents,
 } from '@/lib/session-events'
-import type { ToolEvent, FileInfo } from '@/lib/api/types'
+import type { ToolEvent, FileInfo, RunMessage } from '@/lib/api/types'
 import type { AttachmentFile, TimelineItem } from '@/lib/session-events'
 import { toast } from 'sonner'
 import { ArrowDown, Loader2 } from 'lucide-react'
@@ -55,6 +55,9 @@ function findLatestTool(timeline: TimelineItem[]): ToolEvent | null {
 export function SessionDetailView({ sessionId, initialMessage, initialAttachments, initialModelId, hasInitialMessage }: SessionDetailViewProps) {
   const router = useRouter()
   const chatInputRef = useRef<ChatInputRef>(null)
+  const onSendRecovered = useCallback((message: RunMessage) => {
+    chatInputRef.current?.clearIfConfirmed(message.content, message.attachments ?? [])
+  }, [])
   const {
     session,
     files,
@@ -71,12 +74,12 @@ export function SessionDetailView({ sessionId, initialMessage, initialAttachment
     loadingOlder,
     streamingText,
     cancelRun,
-  } = useSessionDetail(sessionId)
+  } = useSessionDetail(sessionId, onSendRecovered)
 
   // 模型选择状态（提升到此处持有：chat-input 只做受控展示，
   // 支持失败后从外部把选择切换为 Auto 并重发）
   const [selectedModelId, setSelectedModelId] = useState<string>(AUTO_MODEL_ID)
-  const [autoRetry, setAutoRetry] = useState<{message: string; files: FileInfo[]} | null>(null)
+  const [autoRetry, setAutoRetry] = useState(false)
   const [initialMessageSentSessionId, setInitialMessageSentSessionId] = useState<string | null>(null)
   const [selectedHistoryFileIDs, setSelectedHistoryFileIDs] = useState<string[]>([])
   const selectedHistoryFiles = files.filter((file) => selectedHistoryFileIDs.includes(file.id))
@@ -90,7 +93,7 @@ export function SessionDetailView({ sessionId, initialMessage, initialAttachment
   useEffect(() => {
     // 会话切换时清理上一个会话的重试状态。
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    setAutoRetry(null)
+    setAutoRetry(false)
     setSelectedHistoryFileIDs([])
     if (!sessionId) {
       setSelectedModelId(AUTO_MODEL_ID)
@@ -235,30 +238,20 @@ export function SessionDetailView({ sessionId, initialMessage, initialAttachment
 
   const handleSend = useCallback(
     async (message: string, uploadedFiles: FileInfo[], modelId?: string) => {
-      setAutoRetry(null)
+      setAutoRetry(false)
       try {
         const attachmentIds = uploadedFiles.map((f) => f.id)
         await sendMessage(message, attachmentIds, modelId)
       } catch (e) {
         toast.error(e instanceof Error ? e.message : '发送失败，请重试')
         if (modelId && modelRejected(e)) {
-          setAutoRetry({message, files: uploadedFiles})
+          setAutoRetry(true)
         }
         throw e
       }
     },
     [sendMessage]
   )
-
-  const handleAutoRetry = useCallback(() => {
-    if (!autoRetry) return
-    handleModelSelect(AUTO_MODEL_ID)
-    const {message, files} = autoRetry
-    setAutoRetry(null)
-    handleSend(message, files, undefined).then(() => chatInputRef.current?.clear()).catch(() => {
-      // 重试失败已在 handleSend 内 toast，不再叠加
-    })
-  }, [autoRetry, handleModelSelect, handleSend])
 
   const handleViewAllFiles = useCallback(() => {
     refreshFiles()
@@ -312,8 +305,11 @@ export function SessionDetailView({ sessionId, initialMessage, initialAttachment
     }
   }, [timeline, session?.status])
 
+  const [stopping, setStopping] = useState(false)
   const handleStop = useCallback(async () => {
-    if (!session) return
+    if (!session || stopping) return
+    setStopping(true)
+    setAutoRetry(false)
     try {
       const run = await cancelRun()
       if (run?.status === 'cancelled') {
@@ -324,8 +320,10 @@ export function SessionDetailView({ sessionId, initialMessage, initialAttachment
       }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '停止任务失败')
+    } finally {
+      setStopping(false)
     }
-  }, [session, cancelRun, refresh])
+  }, [session, stopping, cancelRun, refresh])
 
   if (loading && !session) {
     return (
@@ -461,17 +459,19 @@ export function SessionDetailView({ sessionId, initialMessage, initialAttachment
                 <div className="flex items-center justify-between gap-2 mx-3 mb-1 px-3 py-2 text-xs rounded-lg bg-red-50 border border-red-200">
                   <span className="text-red-600 truncate">所选模型调用失败，可切换为 Auto 后自动重试</span>
                   <div className="flex gap-1 flex-shrink-0">
-                    <Button size="xs" variant="ghost" className="cursor-pointer" onClick={() => setAutoRetry(null)}>
+                    <Button size="xs" variant="ghost" className="cursor-pointer" onClick={() => setAutoRetry(false)}>
                       忽略
                     </Button>
-                    <Button size="xs" className="cursor-pointer" onClick={handleAutoRetry}>
+                    <Button size="xs" className="cursor-pointer" onClick={() => chatInputRef.current?.retryWithAuto()}>
                       切换 Auto 重试
                     </Button>
                   </div>
                 </div>
               )}
               <ChatInput
+                key={sessionId}
                 ref={chatInputRef}
+                disabled={stopping}
                 onSend={handleSend}
                 modelId={selectedModelId}
                 onModelIdChange={handleModelSelect}

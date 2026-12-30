@@ -53,6 +53,27 @@ type A2AMessage struct {
 	Metadata  map[string]interface{} `json:"metadata,omitempty"`
 }
 
+// 直接回复也可能只包含文件或结构化数据，不能只检查文本。
+func (m A2AMessage) hasContent() bool {
+	for _, part := range m.Parts {
+		switch part.Kind {
+		case a2aPartKindText:
+			if strings.TrimSpace(part.Text) != "" {
+				return true
+			}
+		case a2aPartKindFile:
+			if file := part.File; file != nil && (strings.TrimSpace(file.URI) != "" || strings.TrimSpace(file.Bytes) != "") {
+				return true
+			}
+		case a2aPartKindData:
+			if data := bytes.TrimSpace(part.Data); len(data) != 0 && !bytes.Equal(data, []byte("null")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // A2ATaskStatus 任务状态。
 type A2ATaskStatus struct {
 	State     string      `json:"state"`             // 见 A2A task state 常量
@@ -79,6 +100,16 @@ type A2ATask struct {
 	Metadata  map[string]interface{} `json:"metadata,omitempty"`
 }
 
+// Completed 表示任务已成功完成。
+func (t *A2ATask) Completed() bool {
+	return t.Status.State == a2aTaskStateCompleted
+}
+
+// Terminal 包括成功、失败、取消和拒绝，不含等待输入或授权。
+func (t *A2ATask) Terminal() bool {
+	return isTerminalA2AState(t.Status.State)
+}
+
 // A2AResult message/send 的二选一结果：Task 或 Message。
 type A2AResult struct {
 	Task    *A2ATask    // kind == "task"
@@ -98,10 +129,14 @@ func (r *A2AResult) ExtractText() string {
 		return ""
 	}
 
-	// 任务结果优先取 artifacts 的文本，其次退到 status.message。
-	// 判据是「是否真的提取到非空文本」，而非「artifact 是否存在」：
-	// artifact 只含 file/data 时提取不到文本，此时必须继续回退，
-	// 否则 failed/input-required 等挂在 status.message 上的文本会被漏掉。
+	// 失败原因或等待输入的提问比中间产物更重要，成功时才优先展示产物。
+	var statusText string
+	if r.Task.Status.Message != nil {
+		statusText = extractTextParts(r.Task.Status.Message.Parts)
+		if !r.Task.Completed() && statusText != "" {
+			return statusText
+		}
+	}
 	artifactParts := make([]A2APart, 0, len(r.Task.Artifacts))
 	for _, a := range r.Task.Artifacts {
 		artifactParts = append(artifactParts, a.Parts...)
@@ -109,10 +144,7 @@ func (r *A2AResult) ExtractText() string {
 	if text := extractTextParts(artifactParts); text != "" {
 		return text
 	}
-	if r.Task.Status.Message != nil {
-		return extractTextParts(r.Task.Status.Message.Parts)
-	}
-	return ""
+	return statusText
 }
 
 // extractTextParts 拼接 parts 中所有非空 text 部分，忽略 file/data 等非文本类型。
@@ -208,26 +240,32 @@ func (c *A2AClient) SendMessage(ctx context.Context, endpoint string, message A2
 
 // GetTask 查询任务状态（tasks/get）。
 func (c *A2AClient) GetTask(ctx context.Context, endpoint string, taskID string) (*A2ATask, error) {
-	resp, err := c.doRPC(ctx, endpoint, a2aMethodTasksGet, A2ATaskParams{ID: taskID})
-	if err != nil {
-		return nil, err
-	}
-	var task A2ATask
-	if err := sonic.Unmarshal(resp.Result, &task); err != nil {
-		return nil, fmt.Errorf("解析任务失败: %w", err)
-	}
-	return &task, nil
+	return c.requestTask(ctx, endpoint, a2aMethodTasksGet, taskID)
 }
 
 // CancelTask 取消任务（tasks/cancel）。
 func (c *A2AClient) CancelTask(ctx context.Context, endpoint string, taskID string) (*A2ATask, error) {
-	resp, err := c.doRPC(ctx, endpoint, a2aMethodTasksCancel, A2ATaskParams{ID: taskID})
+	return c.requestTask(ctx, endpoint, a2aMethodTasksCancel, taskID)
+}
+
+func (c *A2AClient) requestTask(ctx context.Context, endpoint, method, taskID string) (*A2ATask, error) {
+	resp, err := c.doRPC(ctx, endpoint, method, A2ATaskParams{ID: taskID})
 	if err != nil {
 		return nil, err
 	}
 	var task A2ATask
 	if err := sonic.Unmarshal(resp.Result, &task); err != nil {
 		return nil, fmt.Errorf("解析任务失败: %w", err)
+	}
+	// 兼容未声明 kind 的旧版任务回执，但明确返回其他类型时不能采信其状态。
+	if task.Kind != "" && task.Kind != a2aKindTask {
+		return nil, fmt.Errorf("%s 返回了无效的任务类型 %q", method, task.Kind)
+	}
+	if strings.TrimSpace(task.ID) == "" || task.ID != taskID {
+		return nil, fmt.Errorf("远程任务 ID 不匹配: 请求 %q，收到 %q", taskID, task.ID)
+	}
+	if strings.TrimSpace(task.Status.State) == "" {
+		return nil, fmt.Errorf("远程任务 %s 缺少状态", taskID)
 	}
 	return &task, nil
 }
@@ -304,11 +342,17 @@ func parseA2AResult(raw json.RawMessage) (*A2AResult, error) {
 		if err := sonic.Unmarshal(raw, &msg); err != nil {
 			return nil, fmt.Errorf("解析消息失败: %w", err)
 		}
+		if !msg.hasContent() {
+			return nil, fmt.Errorf("远程 Agent 返回的消息缺少有效内容")
+		}
 		return &A2AResult{Message: &msg}, nil
 	case a2aKindTask:
 		var task A2ATask
 		if err := sonic.Unmarshal(raw, &task); err != nil {
 			return nil, fmt.Errorf("解析任务失败: %w", err)
+		}
+		if strings.TrimSpace(task.ID) == "" {
+			return nil, fmt.Errorf("远程 Agent 返回的任务缺少 ID")
 		}
 		return &A2AResult{Task: &task}, nil
 	default:

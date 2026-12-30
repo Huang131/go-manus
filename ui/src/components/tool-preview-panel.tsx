@@ -140,6 +140,10 @@ function BrowserPreview({ tool, sessionId, onOpenVNC }: { tool: ToolEvent; sessi
   // 截图先落对象存储，display 里只留文件引用；事件流与数据库中不含 base64
   const screenshotUrl = resolveArtifactUrl(tool.display?.screenshot, sessionId)
   const url = getArg(tool.args, 'url', 'href', 'link')
+  const unavailable = typeof tool.display?.screenshot_error === 'string'
+    ? tool.display.screenshot_error
+    : typeof tool.content === 'string' && tool.args.action === 'screenshot'
+      ? tool.content : '此操作没有可预览的截图'
 
   return (
     <div className="flex flex-col gap-3 p-4 h-full">
@@ -160,7 +164,7 @@ function BrowserPreview({ tool, sessionId, onOpenVNC }: { tool: ToolEvent; sessi
           </ScrollArea>
         ) : (
           <div className="flex items-center justify-center h-full text-sm text-gray-500">
-            等待页面截图...
+            {tool.status === 'called' ? unavailable : '等待页面截图...'}
           </div>
         )}
         {onOpenVNC && (

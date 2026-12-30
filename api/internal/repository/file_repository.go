@@ -23,6 +23,7 @@ type FileRepository interface {
 	GetBySessionAndHash(ctx context.Context, sessionID, sha256 string) (*model.File, error)
 	Update(ctx context.Context, file *model.File) error
 	Delete(ctx context.Context, id string) error
+	EnqueueObjectDelete(ctx context.Context, key string) error
 	PendingObjectDeletes(ctx context.Context, limit int) ([]string, error)
 	AckObjectDelete(ctx context.Context, key string) error
 	DeleteBySessionID(ctx context.Context, sessionID string) error
@@ -262,6 +263,13 @@ func (r *PostgresFileRepository) DeleteByIDs(ctx context.Context, ids []string) 
 // IsDuplicateFileContent 区分相同内容的并发写入和提交结果不确定的连接错误。
 func IsDuplicateFileContent(err error) bool {
 	return isUniqueConstraint(err, "uq_files_session_sha256")
+}
+
+// EnqueueObjectDelete 登记已确认的重复上传对象。调用方只传本次新生成、未被采用的键。
+func (r *PostgresFileRepository) EnqueueObjectDelete(ctx context.Context, key string) error {
+	_, err := r.queryer().Exec(ctx, `INSERT INTO pending_object_deletes(object_key)
+        VALUES ($1) ON CONFLICT DO NOTHING`, key)
+	return err
 }
 
 // PendingObjectDeletes 轮转最旧的一批任务，防止单个失败对象堵塞队列。

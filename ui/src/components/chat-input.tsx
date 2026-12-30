@@ -25,6 +25,8 @@ interface ChatInputProps {
   disabled?: boolean
   /** 当前会话 ID，上传附件时会关联到该会话 */
   sessionId?: string | null
+  /** 首页尚无会话时按需创建 */
+  ensureSession?: () => Promise<string>
   /** 用户本轮显式选择复用的历史文件 */
   referencedFiles?: FileInfo[]
   /** 移除一个显式选择的历史文件 */
@@ -41,12 +43,12 @@ export interface ChatInputRef {
   setInputText: (text: string) => void
   getInputValue: () => string
   getFiles: () => FileInfo[]
-  /** 清空输入框与附件列表（如"切换 Auto 重试"成功发起后） */
-  clear: () => void
+  clearIfConfirmed: (message: string, attachmentIds: string[]) => void
+  retryWithAuto: () => void
 }
 
 export const ChatInput = forwardRef<ChatInputRef, ChatInputProps>(
-  ({ className, onInputValueChange, onSend, disabled = false, sessionId, referencedFiles = [], onRemoveReferencedFile, onClearReferencedFiles, isRunning = false, onStop, modelId: modelIdProp, onModelIdChange }, ref) => {
+  ({ className, onInputValueChange, onSend, disabled = false, sessionId, ensureSession, referencedFiles = [], onRemoveReferencedFile, onClearReferencedFiles, isRunning = false, onStop, modelId: modelIdProp, onModelIdChange }, ref) => {
     // 受控/非受控双模式：父组件传 modelId 则受控（支持外部干预，如切 Auto 重试）；
     // 不传则内部自持，默认 Auto。
     const [internalModelId, setInternalModelId] = useState<string>(AUTO_MODEL_ID)
@@ -65,11 +67,14 @@ export const ChatInput = forwardRef<ChatInputRef, ChatInputProps>(
       onModelIdChange?.(AUTO_MODEL_ID)
     }
   }, [modelsLoading, models, modelId, onModelIdChange])
-  const [uploading, setUploading] = useState(false)
+    const [uploading, setUploading] = useState(false)
     const [sending, setSending] = useState(false)
     const [inputValue, setInputValue] = useState('')
-    const [files, setFiles] = useState<FileInfo[]>([])
-    const attachedFiles = mergeAttachmentFiles(files, referencedFiles)
+    // 上传成功后只保留服务端文件信息，失败时保留原文件供重试。
+    const [files, setFiles] = useState<(FileInfo | File)[]>([])
+    const failed = files.filter((file): file is File => !('id' in file))
+    const attachedFiles = mergeAttachmentFiles(files.filter(file => 'id' in file), referencedFiles)
+    const sendBlocked = uploading || sending || disabled || isRunning || failed.length > 0
     const fileInputRef = useRef<HTMLInputElement>(null)
     const textareaRef = useRef<HTMLTextAreaElement>(null)
 
@@ -77,6 +82,13 @@ export const ChatInput = forwardRef<ChatInputRef, ChatInputProps>(
       const value = e.target.value
       setInputValue(value)
       onInputValueChange?.(value)
+    }
+
+    const clearDraft = () => {
+      setInputValue('')
+      setFiles([])
+      onClearReferencedFiles?.()
+      onInputValueChange?.('')
     }
 
     useImperativeHandle(ref, () => ({
@@ -88,54 +100,50 @@ export const ChatInput = forwardRef<ChatInputRef, ChatInputProps>(
       },
       getInputValue: () => inputValue,
       getFiles: () => attachedFiles,
-      clear: () => {
-        setInputValue('')
-        setFiles([])
-        onClearReferencedFiles?.()
-        onInputValueChange?.('')
+      clearIfConfirmed: (message, ids) => {
+        // 历史确认可能晚于下一次编辑，不能清掉新正文、附件或仍待重试的文件。
+        if (uploading || failed.length || inputValue.trim() !== message) return
+        if (attachedFiles.length !== ids.length || attachedFiles.some((file, i) => file.id !== ids[i])) return
+        clearDraft()
+      },
+      retryWithAuto: () => {
+        if (uploading || failed.length) {
+          toast.error('请先完成附件上传或移除失败的文件')
+          return
+        }
+        if (sendBlocked) return
+        handleModelChange(AUTO_MODEL_ID)
+        void handleSend(AUTO_MODEL_ID)
       },
     }))
 
-    const handleFileSelect = async (event: React.ChangeEvent<HTMLInputElement>) => {
-      const selectedFiles = event.target.files
-      if (!selectedFiles || selectedFiles.length === 0) {
-        return
-      }
-
+    const uploadFiles = async (selected: File[], retry?: File) => {
       setUploading(true)
-
       try {
-        const uploadPromises = Array.from(selectedFiles).map(async (file) => {
+        const id = sessionId || await ensureSession?.()
+        if (!id) throw new Error('未能获取上传会话')
+        const results = await Promise.all(selected.map(async file => {
           try {
-            const fileInfo = await fileApi.uploadFile({
-              file,
-              ...(sessionId && { session_id: sessionId }),
-            })
-            return fileInfo
+            return await fileApi.uploadFile({file, session_id: id})
           } catch (error) {
             const errorMessage = error instanceof Error ? error.message : '上传失败'
             toast.error(`文件「${file.name}」上传失败: ${errorMessage}`)
-            return null
+            return file
           }
-        })
-
-        const uploadedFiles = (await Promise.all(uploadPromises)).filter(
-          (file): file is FileInfo => file !== null
-        )
-
-        if (uploadedFiles.length > 0) {
-          setFiles((prev) => [...prev, ...uploadedFiles])
-          toast.success(`成功上传 ${uploadedFiles.length} 个文件`)
-        }
-      } catch {
-        toast.error('文件上传过程中发生错误')
+        }))
+        setFiles(prev => retry ? prev.map(file => file === retry ? results[0] : file) : [...prev, ...results])
+      } catch (error) {
+        if (!retry) setFiles(prev => [...prev, ...selected])
+        toast.error(error instanceof Error ? error.message : '创建上传会话失败')
       } finally {
         setUploading(false)
-        // 重置input，以便可以重复选择同一文件
-        if (fileInputRef.current) {
-          fileInputRef.current.value = ''
-        }
       }
+    }
+
+    const handleFileSelect = (event: React.ChangeEvent<HTMLInputElement>) => {
+      const selected = Array.from(event.target.files ?? [])
+      event.target.value = ''
+      if (selected.length) void uploadFiles(selected)
     }
 
     const handleUploadClick = () => {
@@ -143,13 +151,13 @@ export const ChatInput = forwardRef<ChatInputRef, ChatInputProps>(
     }
 
     const handleRemoveFile = (fileId: string) => {
-      setFiles((prev) => prev.filter((file) => file.id !== fileId))
+      setFiles((prev) => prev.filter((file) => !('id' in file) || file.id !== fileId))
       onRemoveReferencedFile?.(fileId)
     }
 
-    const handleSend = async () => {
+    const handleSend = async (selectedModel = modelId) => {
       // 快捷键不会经过发送按钮的 disabled 属性，运行中必须在这里再次拦截。
-      if (uploading || sending || disabled || isRunning) return
+      if (sendBlocked) return
       const trimmedMessage = inputValue.trim()
       
       // 验证消息不为空
@@ -163,12 +171,9 @@ export const ChatInput = forwardRef<ChatInputRef, ChatInputProps>(
       if (onSend) {
         setSending(true)
         try {
-          await onSend(trimmedMessage, attachedFiles, modelId === AUTO_MODEL_ID ? undefined : modelId)
+          await onSend(trimmedMessage, attachedFiles, selectedModel === AUTO_MODEL_ID ? undefined : selectedModel)
           // 发送成功后清空输入框和文件列表
-          setInputValue('')
-          setFiles([])
-          onClearReferencedFiles?.()
-          onInputValueChange?.('')
+          clearDraft()
         } catch (error) {
           // 错误处理由 onSend 内部处理
           console.error('发送消息失败:', error)
@@ -232,6 +237,13 @@ export const ChatInput = forwardRef<ChatInputRef, ChatInputProps>(
           </ScrollArea>
         </div>
       )}
+      {failed.map((file, index) => (
+        <div key={index} className="flex items-center gap-2 px-4 mb-2 text-xs" role="alert">
+          <span className="truncate text-red-600">{file.name} 上传失败</span>
+          <Button size="xs" variant="outline" disabled={uploading || disabled} onClick={() => uploadFiles([file], file)}>重试</Button>
+          <Button size="xs" variant="ghost" disabled={uploading || disabled} onClick={() => setFiles(prev => prev.filter(item => item !== file))}>移除</Button>
+        </div>
+      ))}
       {/* 中间输入框 */}
       <div className="px-4 mb-3">
         <textarea
@@ -255,13 +267,13 @@ export const ChatInput = forwardRef<ChatInputRef, ChatInputProps>(
             multiple
             className="hidden"
             onChange={handleFileSelect}
-            disabled={uploading || sending}
+            disabled={uploading || sending || disabled}
           />
           <Button
             variant="outline"
             className="rounded-full w-8 h-8 cursor-pointer flex-shrink-0"
             onClick={handleUploadClick}
-            disabled={uploading || sending}
+            disabled={uploading || sending || disabled}
           >
             {uploading ? (
               <Loader2 className="size-4 animate-spin"/>
@@ -287,13 +299,18 @@ export const ChatInput = forwardRef<ChatInputRef, ChatInputProps>(
         </div>
         {/* 发送/暂停按钮 */}
         <div className="flex gap-2">
+          {!isRunning && onStop && (
+            <Button size="sm" variant="outline" onClick={onStop} disabled={sending || disabled}>
+              结束任务
+            </Button>
+          )}
           {isRunning ? (
             // 任务运行中时显示暂停按钮
             <Button
               variant="outline"
               className="rounded-full w-8 h-8 cursor-pointer"
               onClick={onStop}
-              disabled={!onStop}
+              disabled={!onStop || disabled}
             >
               <Pause className="size-4" />
             </Button>
@@ -302,8 +319,8 @@ export const ChatInput = forwardRef<ChatInputRef, ChatInputProps>(
             <Button
               variant="outline"
               className="rounded-full w-8 h-8 cursor-pointer"
-              onClick={handleSend}
-              disabled={uploading || sending || disabled || !inputValue.trim()}
+              onClick={() => handleSend()}
+              disabled={sendBlocked || !inputValue.trim()}
             >
               {sending ? (
                 <Loader2 className="size-4 animate-spin"/>

@@ -9,16 +9,13 @@ const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || "/api";
 export const fileApi = {
   /**
    * 上传文件
-   * @param params 上传参数，包含文件和可选的会话 ID
+   * @param params 上传参数，包含文件和所属会话 ID
    * @returns 文件信息
    */
   uploadFile: async (params: FileUploadParams): Promise<FileInfo> => {
     const formData = new FormData();
     formData.append("file", params.file);
-    
-    if (params.session_id) {
-      formData.append("session_id", params.session_id);
-    }
+    formData.append("session_id", params.session_id);
 
     return post<FileInfo>("/files", formData);
   },

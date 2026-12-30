@@ -33,6 +33,9 @@ type runStore interface {
 	FinishTerminal(ctx context.Context, runID string, terminal repository.TerminalTransition, final *model.RunMessage) (bool, error)
 }
 
+// ErrRunBudgetExceeded 区分整个 Run 的资源耗尽与单次模型请求超时。
+var ErrRunBudgetExceeded = errors.New("run execution budget exceeded")
+
 // ErrExecutionLeaseUnsupported 表示底层仓储尚未提供跨实例执行租约能力。
 // 仅用于兼容内存测试替身，生产 PostgreSQL 仓储必须实现该能力。
 var ErrExecutionLeaseUnsupported = errors.New("execution lease is unsupported")
@@ -75,7 +78,7 @@ type RunService interface {
 	ReconcileCancelling(ctx context.Context, id string) (*model.Run, error)
 	SaveWaitingInput(ctx context.Context, runID string, snapshot model.RunExecutionSnapshot, question *model.RunMessage) error
 	Finish(ctx context.Context, runID string, result RunExecutionResult) error
-	ClaimExecution(ctx context.Context, runID, owner string, leaseTTL time.Duration) (*model.Run, bool, error)
+	ClaimExecution(ctx context.Context, target model.ExecutionTarget, owner string, leaseTTL time.Duration) (*model.Run, bool, error)
 	RenewExecution(ctx context.Context, runID, owner string, fence int64, leaseTTL time.Duration) (bool, error)
 	ReleaseExecution(ctx context.Context, runID, owner string, fence int64) (bool, error)
 	SaveWaitingInputWithLease(ctx context.Context, runID string, snapshot model.RunExecutionSnapshot, question *model.RunMessage, owner string, fence int64) error
@@ -359,12 +362,12 @@ func (s *defaultRunService) SaveWaitingInput(ctx context.Context, runID string, 
 }
 
 // ClaimExecution 原子领取跨实例执行权；生产仓储缺少租约能力时明确返回兼容错误。
-func (s *defaultRunService) ClaimExecution(ctx context.Context, runID, owner string, leaseTTL time.Duration) (*model.Run, bool, error) {
+func (s *defaultRunService) ClaimExecution(ctx context.Context, target model.ExecutionTarget, owner string, leaseTTL time.Duration) (*model.Run, bool, error) {
 	leaseStore, ok := s.store.(executionLeaseStore)
 	if !ok {
 		return nil, false, ErrExecutionLeaseUnsupported
 	}
-	return leaseStore.ClaimExecution(ctx, runID, owner, leaseTTL)
+	return leaseStore.ClaimExecution(ctx, target, owner, leaseTTL)
 }
 
 func (s *defaultRunService) RenewExecution(ctx context.Context, runID, owner string, fence int64, leaseTTL time.Duration) (bool, error) {
@@ -432,6 +435,8 @@ func (s *defaultRunService) finish(ctx context.Context, runID string, result Run
 	case RunExecutionFailed:
 		terminal = repository.TerminalTransition{Status: model.RunStatusFailed, Snapshot: result.Snapshot, ErrorCode: "execution_failed", ErrorMessage: errorMessage(result.Error)}
 		switch {
+		case errors.Is(result.Error, ErrRunBudgetExceeded):
+			terminal.ErrorCode = "run_budget_exceeded"
 		case llmcore.IsKind(result.Error, llmcore.KindTimeout), errors.Is(result.Error, context.DeadlineExceeded):
 			terminal.ErrorCode = "llm_timeout"
 		case errors.Is(result.Error, llmcore.ErrIncompleteStream):
@@ -553,7 +558,12 @@ func (s *defaultRunService) SubmitInput(ctx context.Context, runID string, input
 		if existing.RequestedModelID != llm.ModelIDFromContext(ctx) || !sameInputMessage(existing, run, input) {
 			return nil, apperr.Conflict("idempotency key is already bound to different input")
 		}
-		return &RunResume{Run: run, AlreadyApplied: true}, nil
+		// 回答可能在首次读取 Run 和查询消息之间提交，不能返回提交前的等待状态。
+		current, err := s.Get(ctx, runID)
+		if err != nil {
+			return nil, err
+		}
+		return &RunResume{Run: current, AlreadyApplied: true}, nil
 	}
 	if run.Status != model.RunStatusWaitingInput {
 		return nil, runStatusConflict(run, "run is not waiting for input")

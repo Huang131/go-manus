@@ -27,10 +27,11 @@ type MockFileRepository struct {
 	deleteByIDsErr error
 
 	// 记录的行为
-	createdKey   string
-	deletedID    string
-	deletedIDs   []string
-	expiredCalls int
+	pendingDeletes []string
+	createdKey     string
+	deletedID      string
+	deletedIDs     []string
+	expiredCalls   int
 }
 
 func NewMockFileRepository() *MockFileRepository {
@@ -172,7 +173,19 @@ func (s *MockFileStorage) GetURL(_ context.Context, key string) (string, error) 
 
 var _ FileStorage = (*MockFileStorage)(nil)
 
-func (m *MockFileRepository) PendingObjectDeletes(context.Context, int) ([]string, error) {
-	return nil, nil
+func (m *MockFileRepository) EnqueueObjectDelete(_ context.Context, key string) error {
+	m.pendingDeletes = append(m.pendingDeletes, key)
+	return nil
 }
-func (m *MockFileRepository) AckObjectDelete(context.Context, string) error { return nil }
+func (m *MockFileRepository) PendingObjectDeletes(context.Context, int) ([]string, error) {
+	return append([]string(nil), m.pendingDeletes...), nil
+}
+func (m *MockFileRepository) AckObjectDelete(_ context.Context, key string) error {
+	for i, k := range m.pendingDeletes {
+		if k == key {
+			m.pendingDeletes = append(m.pendingDeletes[:i], m.pendingDeletes[i+1:]...)
+			break
+		}
+	}
+	return nil
+}

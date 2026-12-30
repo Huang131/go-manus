@@ -47,7 +47,7 @@ func TestUploadCompensatesOnlyConfirmedDuplicate(t *testing.T) {
 				if file.ID != "old" || len(storage.deletedKeys) != 1 || storage.deletedKeys[0] != storage.uploadedKey {
 					t.Fatalf("duplicate=%v removed=%v", file, storage.deletedKeys)
 				}
-			} else if len(storage.deletedKeys) != 0 {
+			} else if len(storage.deletedKeys) != 0 || len(repo.pendingDeletes) != 0 {
 				t.Fatalf("deleted unconfirmed object %v", storage.deletedKeys)
 			}
 		})
@@ -85,5 +85,23 @@ func TestRetryPendingObjectDeletion(t *testing.T) {
 	}
 	if len(repo.pending) != 0 || len(storage.deletedKeys) != 1 || storage.deletedKeys[0] != "k" {
 		t.Fatalf("pending=%v deleted=%v", repo.pending, storage.deletedKeys)
+	}
+}
+
+func TestUploadRetriesConfirmedDuplicateDeletion(t *testing.T) {
+	repo := &uncertainFileInsert{duplicate: true}
+	s := &MockFileStorage{deleteErr: errors.New("offline")}
+	f, err := NewFileService(repo, s).UploadFile(t.Context(), "session", "report.csv", strings.NewReader("abc"), 3, "text/csv")
+	if err != nil || f.ID != "old" {
+		t.Fatalf("file=%+v err=%v", f, err)
+	}
+	if len(repo.pendingDeletes) != 1 || repo.pendingDeletes[0] != s.uploadedKey {
+		t.Fatalf("missing retry %v", repo.pendingDeletes)
+	}
+	s.deleteErr = nil
+	_, err = NewFileCleanupService(repo, s).CleanExpiredFiles(t.Context(), "24h", 10)
+	t.Logf("old=%s temporary=%s removed=%v err=%v", f.Key, s.uploadedKey, s.deletedKeys, err)
+	if err != nil || len(repo.pendingDeletes) != 0 || len(s.deletedKeys) != 1 || s.deletedKeys[0] != s.uploadedKey || s.uploadedKey == f.Key {
+		t.Error("no cleanup retry of orphan key")
 	}
 }

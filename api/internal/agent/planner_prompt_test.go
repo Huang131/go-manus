@@ -41,7 +41,7 @@ func TestPromptsDoNotExpandPlaceholdersInsideValues(t *testing.T) {
 		}},
 	}
 	mock := &mockLLM{responses: []*llmcore.LLMResponse{
-		{Message: llmcore.Message{ContentText: `{"goal":"解释","steps":[]}`}},
+		{Message: llmcore.Message{ContentText: `{"goal":"解释","steps":[{"id":"A","description":"解释变量"}]}`}},
 		{Message: llmcore.Message{ContentText: `{"steps":[]}`}},
 		{Message: llmcore.Message{ContentText: `{"success":true,"result":"完成"}`}},
 	}}
@@ -70,6 +70,16 @@ func TestPromptsDoNotExpandPlaceholdersInsideValues(t *testing.T) {
 			if !strings.Contains(prompt, part) {
 				t.Errorf("prompt %d missing %q", i, part)
 			}
+		}
+	}
+}
+
+func TestCreatePlanRequiresInitialSteps(t *testing.T) {
+	for _, output := range []string{`{}`, `{"steps":null}`, `{"steps":[]}`} {
+		mock := &mockLLM{responses: []*llmcore.LLMResponse{{Message: llmcore.Message{ContentText: output}}}}
+		planner := NewPlannerAgent("s", defaultAgentSettings(), mock, nil)
+		if plan, _, err := planner.CreatePlan(t.Context(), &TaskInput{}); err == nil || plan != nil {
+			t.Errorf("accepted empty initial plan %s", output)
 		}
 	}
 }

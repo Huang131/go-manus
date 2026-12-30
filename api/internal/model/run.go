@@ -220,6 +220,18 @@ type Run struct {
 	UpdatedAt           time.Time              `json:"updated_at"`
 }
 
+// ExecutionTarget 标识生成本次输入时看到的那一轮，领取时与数据库原子比对。
+type ExecutionTarget struct {
+	RunID            string
+	Status           RunStatus
+	SnapshotRevision int
+	Fence            int64
+}
+
+func (r *Run) ExecutionTarget() ExecutionTarget {
+	return ExecutionTarget{RunID: r.ID, Status: r.Status, SnapshotRevision: r.SnapshotRevision, Fence: r.ExecutionFence}
+}
+
 // RunMessage 是后续 messages 持久化表的领域模型。
 type RunMessage struct {
 	RequestedModelID string      `json:"requested_model_id,omitempty"`

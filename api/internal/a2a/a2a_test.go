@@ -200,6 +200,12 @@ func TestParseA2AResult(t *testing.T) {
 		wantText string
 	}{
 		{
+			name:     "失败状态的说明不能被中间产物掩盖",
+			raw:      `{"kind":"task","id":"t5","status":{"state":"failed","message":{"parts":[{"kind":"text","text":"提交失败"}]}},"artifacts":[{"parts":[{"kind":"text","text":"已生成草稿"}]}]}`,
+			wantTask: true,
+			wantText: "提交失败",
+		},
+		{
 			name:     "task 响应",
 			raw:      `{"kind":"task","id":"t1","status":{"state":"completed"},"artifacts":[{"parts":[{"kind":"text","text":"任务完成"}]}]}`,
 			wantTask: true,
@@ -256,14 +262,72 @@ func TestParseA2AResult(t *testing.T) {
 	}
 }
 
-func TestParseA2AResultRejectsUnknownKind(t *testing.T) {
+func TestA2AClientValidatesTaskReceipts(t *testing.T) {
+	for _, tc := range []struct {
+		name, result string
+		valid        bool
+	}{
+		{"task", `{"kind":"task","id":"t1","status":{"state":"canceled"}}`, true},
+		{"legacy", `{"id":"t1","status":{"state":"canceled"}}`, true},
+		{"other task", `{"kind":"task","id":"other","status":{"state":"completed"}}`, false},
+		{"wrong kind", `{"kind":"message","id":"t1","status":{"state":"completed"}}`, false},
+		{"missing state", `{"kind":"task","id":"t1"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := NewA2AClient(time.Second)
+			client.httpClient.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				var rpcReq A2AJSONRPCRequest
+				if err := json.NewDecoder(req.Body).Decode(&rpcReq); err != nil {
+					return nil, err
+				}
+				return jsonResponse(`{"jsonrpc":"2.0","id":"` + rpcReq.ID + `","result":` + tc.result + `}`), nil
+			})
+			for _, call := range []struct {
+				name   string
+				invoke func(context.Context, string, string) (*A2ATask, error)
+			}{
+				{"tasks/get", client.GetTask},
+				{"tasks/cancel", client.CancelTask},
+			} {
+				task, err := call.invoke(t.Context(), "https://remote.example/rpc", "t1")
+				if (err == nil) != tc.valid || (task != nil) != tc.valid {
+					t.Errorf("%s receipt: task=%+v err=%v", call.name, task, err)
+				}
+			}
+		})
+	}
+}
+
+func TestA2ADirectMessageRequiresContent(t *testing.T) {
+	for _, tc := range []struct {
+		raw   string
+		valid bool
+	}{
+		{`{"kind":"message"}`, false},
+		{`{"kind":"message","parts":[]}`, false},
+		{`{"kind":"message","parts":[{"kind":"text","text":" "}]}`, false},
+		{`{"kind":"message","parts":[{"kind":"data","data":null}]}`, false},
+		{`{"kind":"message","parts":[{"kind":"file","file":{"name":"report.csv"}}]}`, false},
+		{`{"kind":"message","parts":[{"kind":"data","data":{"count":0}}]}`, true},
+		{`{"kind":"message","parts":[{"kind":"file","file":{"bytes":"YQ=="}}]}`, true},
+		{`{"kind":"message","parts":[{"kind":"file","file":{"uri":"https://remote.example/report.csv"}}]}`, true},
+	} {
+		result, err := parseA2AResult(json.RawMessage(tc.raw))
+		if (err == nil) != tc.valid || (result != nil) != tc.valid {
+			t.Errorf("response=%s result=%+v err=%v", tc.raw, result, err)
+		}
+	}
+}
+
+func TestParseA2AResultRejectsUnknownKindOrMissingTaskID(t *testing.T) {
 	for _, raw := range []string{
 		`{"kind":"unknown","id":"t1"}`,
 		`{"id":"legacy-task","status":{"state":"working"}}`,
+		`{"kind":"task","status":{"state":"completed"}}`,
 	} {
 		t.Run(raw, func(t *testing.T) {
 			if _, err := parseA2AResult(json.RawMessage(raw)); err == nil {
-				t.Fatal("parseA2AResult() error = nil, want unsupported kind error")
+				t.Fatal("parseA2AResult() accepted invalid result")
 			}
 		})
 	}

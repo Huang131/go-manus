@@ -69,7 +69,7 @@ func TestPlannerEngineRequiresCompleteSummary(t *testing.T) {
 				if result.Kind != service.RunExecutionSucceeded || done != 1 || result.Text != tt.text {
 					t.Fatalf("result=%+v done=%d", result, done)
 				}
-			} else if result.Kind != service.RunExecutionFailed || result.Error == nil || done != 0 || (tt.text != "" && result.Text == tt.text) {
+			} else if result.Kind != service.RunExecutionFailed || result.Error == nil || done != 0 || result.Text != "" {
 				t.Fatalf("incomplete summary accepted: kind=%v err=%v done=%d text=%q", result.Kind, result.Error, done, result.Text)
 			}
 		})
@@ -106,5 +106,16 @@ func TestReActRejectsIncompleteNonStreamingSummary(t *testing.T) {
 		if got, _, err := NewReActAgent("session", adapterSettings(), provider, nil).Summarize(t.Context()); err == nil {
 			t.Errorf("accepted incomplete summary %q", got)
 		}
+	}
+}
+
+func TestPlannerPreservesValidSummaryOfFailedStep(t *testing.T) {
+	provider := &adapterLLM{responses: []*llmcore.LLMResponse{
+		budgetResponse(orderPlan, 1000), budgetResponse(`{"success":false,"result":"无权限读取订单"}`, 1000),
+		budgetResponse("请先开通查看订单权限", 1000),
+	}}
+	result, err := (&PlannerEngineAdapter{LLM: provider}).Execute(t.Context(), budgetInput())
+	if err != nil || result.Kind != service.RunExecutionFailed || result.Text != "请先开通查看订单权限" {
+		t.Fatalf("failed step summary lost: result=%+v err=%v", result, err)
 	}
 }

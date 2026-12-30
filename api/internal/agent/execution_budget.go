@@ -2,17 +2,19 @@ package agent
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/Huang131/go-manus/api/internal/model"
+	"github.com/Huang131/go-manus/api/internal/service"
 	"github.com/Huang131/go-manus/api/internal/settings"
 )
 
 // ErrRunBudgetExceeded 表示一次 Run 的累计资源预算已用尽。
-var ErrRunBudgetExceeded = errors.New("run execution budget exceeded")
+var ErrRunBudgetExceeded = service.ErrRunBudgetExceeded
+
+var errRunDurationExceeded = fmt.Errorf("%w: execution duration exceeded", ErrRunBudgetExceeded)
 
 const (
 	defaultMaxRunLLMCalls  = 100
@@ -69,16 +71,21 @@ func newExecutionBudget(snapshot model.RunExecutionSnapshot, cfg settings.AgentS
 	if limits.duration <= 0 {
 		limits.duration = defaultMaxRunDuration
 	}
-	started := time.Now().UTC()
+	started := time.Now()
 	return &executionBudget{llmCalls: snapshot.Budget.LLMCalls, toolCalls: snapshot.Budget.ToolCalls, totalTokens: snapshot.Budget.TotalTokens, elapsed: time.Duration(snapshot.Budget.ElapsedMilliseconds) * time.Millisecond, startedAt: started, limits: limits}
+}
+
+// deadline 只扣除前几轮实际执行的时间，等待用户回复不占用预算。
+func (b *executionBudget) deadline() time.Time {
+	return b.startedAt.Add(b.limits.duration - b.elapsed)
 }
 
 func (b *executionBudget) checkContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if b.elapsed+time.Since(b.startedAt) >= b.limits.duration {
-		return fmt.Errorf("%w: execution duration exceeded", ErrRunBudgetExceeded)
+	if !time.Now().Before(b.deadline()) {
+		return errRunDurationExceeded
 	}
 	return nil
 }
@@ -91,6 +98,9 @@ func (b *executionBudget) beforeLLM(ctx context.Context) error {
 	}
 	if b.llmCalls >= b.limits.llmCalls {
 		return fmt.Errorf("%w: LLM calls exceeded (%d)", ErrRunBudgetExceeded, b.limits.llmCalls)
+	}
+	if b.totalTokens >= b.limits.tokens {
+		return fmt.Errorf("%w: tokens exhausted (%d)", ErrRunBudgetExceeded, b.limits.tokens)
 	}
 	b.llmCalls++
 	return nil
@@ -115,10 +125,11 @@ func (b *executionBudget) addTokens(tokens int) error {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.totalTokens+tokens > b.limits.tokens {
+	// 即使输出不能被采用，模型已经消耗的 Token 也要进入快照。
+	b.totalTokens += tokens
+	if b.totalTokens > b.limits.tokens {
 		return fmt.Errorf("%w: tokens exceeded (%d)", ErrRunBudgetExceeded, b.limits.tokens)
 	}
-	b.totalTokens += tokens
 	return nil
 }
 
@@ -126,6 +137,6 @@ func (b *executionBudget) snapshot() model.RunExecutionBudget {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	elapsed := b.elapsed + time.Since(b.startedAt)
-	started := b.startedAt
+	started := b.startedAt.UTC()
 	return model.RunExecutionBudget{LLMCalls: b.llmCalls, ToolCalls: b.toolCalls, TotalTokens: b.totalTokens, ElapsedMilliseconds: elapsed.Milliseconds(), StartedAt: &started}
 }

@@ -291,3 +291,21 @@ func TestFileDeleteQueuesObjectAtomically(t *testing.T) {
 	require.NoError(t, repo.Delete(ctx, file.ID))
 	require.Equal(t, 1, count())
 }
+
+func TestFileDuplicateCleanupQueueIsIdempotent(t *testing.T) {
+	ctx := t.Context()
+	repo := testFileRepo(t)
+	key := "files/duplicate/" + uuid.NewString()
+	defer testDB.Pool.Exec(ctx, "DELETE FROM pending_object_deletes WHERE object_key=$1", key)
+	for i := 0; i < 2; i++ {
+		require.NoError(t, repo.EnqueueObjectDelete(ctx, key))
+	}
+	var count int
+	check := func(want int) {
+		require.NoError(t, testDB.Pool.QueryRow(ctx, "SELECT COUNT(*) FROM pending_object_deletes WHERE object_key=$1", key).Scan(&count))
+		require.Equal(t, want, count)
+	}
+	check(1)
+	require.NoError(t, repo.AckObjectDelete(ctx, key))
+	check(0)
+}

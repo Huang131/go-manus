@@ -76,7 +76,7 @@ type RunRepository interface {
 // ExecutionLeaseRepository 是跨实例执行器使用的可选租约能力。
 // 单独定义接口，保持只需要持久化生命周期的测试替身无需实现租约细节。
 type ExecutionLeaseRepository interface {
-	ClaimExecution(ctx context.Context, runID, owner string, leaseTTL time.Duration) (*model.Run, bool, error)
+	ClaimExecution(ctx context.Context, target model.ExecutionTarget, owner string, leaseTTL time.Duration) (*model.Run, bool, error)
 	RenewExecution(ctx context.Context, runID, owner string, fence int64, leaseTTL time.Duration) (bool, error)
 	ReleaseExecution(ctx context.Context, runID, owner string, fence int64) (bool, error)
 	EnterWaitingInputWithLease(ctx context.Context, runID string, expectedRevision int, snapshot model.RunExecutionSnapshot, question *model.RunMessage, owner string, fence int64) (bool, error)
@@ -486,8 +486,8 @@ func (r *PostgresRunRepository) TransitionStatus(ctx context.Context, id string,
 
 // ClaimExecution 原子领取一次 Run 的执行权。
 // pending Run 会在领取时迁移为 running；running Run 只有在租约缺失或已过期时才能被接管。
-func (r *PostgresRunRepository) ClaimExecution(ctx context.Context, runID, owner string, leaseTTL time.Duration) (*model.Run, bool, error) {
-	if strings.TrimSpace(runID) == "" || strings.TrimSpace(owner) == "" {
+func (r *PostgresRunRepository) ClaimExecution(ctx context.Context, target model.ExecutionTarget, owner string, leaseTTL time.Duration) (*model.Run, bool, error) {
+	if strings.TrimSpace(target.RunID) == "" || strings.TrimSpace(owner) == "" {
 		return nil, false, fmt.Errorf("run id and execution owner are required")
 	}
 	if leaseTTL <= 0 {
@@ -501,13 +501,13 @@ func (r *PostgresRunRepository) ClaimExecution(ctx context.Context, runID, owner
 			execution_fence = execution_fence + 1,
 			started_at = CASE WHEN status = 'pending' AND started_at IS NULL THEN CURRENT_TIMESTAMP(0) ELSE started_at END,
 			updated_at = CURRENT_TIMESTAMP(0)
-		WHERE id = $1
+		WHERE id = $1 AND status = $4 AND snapshot_revision = $5 AND execution_fence = $6
 		  AND (
 			status = 'pending'
 			OR (status = 'running' AND (execution_lease_until IS NULL OR execution_lease_until <= CURRENT_TIMESTAMP(6)))
 		  )
 		RETURNING `+runColumns+`
-	`, runID, owner, leaseTTL.String()))
+	`, target.RunID, owner, leaseTTL.String(), target.Status, target.SnapshotRevision, target.Fence))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, false, nil
 	}

@@ -97,6 +97,10 @@ func (a *PlannerAgent) CreatePlan(ctx context.Context, input *TaskInput) (*model
 		return nil, reply, fmt.Errorf("解析计划失败: %w", err)
 	}
 
+	// 只有更新计划时，空数组才表示没有剩余步骤。
+	if len(result.Steps) == 0 {
+		return nil, "", fmt.Errorf("初始计划至少需要一个步骤")
+	}
 	steps, err := mergePlannedSteps(nil, result.Steps)
 	if err != nil {
 		return nil, "", err

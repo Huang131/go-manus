@@ -270,7 +270,8 @@ func (a *BaseAgent) invokeLLM(ctx context.Context, req *llm.LLMRequest, publishD
 // invokeLLMWithEmission 与 invokeLLM 相同，但额外返回本次调用是否已经向事件流发布文本增量。
 // 总结阶段据此避免同时发送 message_delta/message_done 和重复的 message 事件。
 func (a *BaseAgent) invokeLLMWithEmission(ctx context.Context, req *llm.LLMRequest, publishDeltas bool) (*llmcore.LLMResponse, bool, error) {
-	if budget := executionBudgetFromContext(ctx); budget != nil {
+	budget := executionBudgetFromContext(ctx)
+	if budget != nil {
 		if err := budget.beforeLLM(ctx); err != nil {
 			return nil, false, err
 		}
@@ -278,18 +279,17 @@ func (a *BaseAgent) invokeLLMWithEmission(ctx context.Context, req *llm.LLMReque
 	streaming, ok := a.llm.(llm.StreamingLLM)
 	if !ok {
 		resp, err := a.llm.Invoke(ctx, req)
+		// 计费依据是已收到的响应，输出校验、上游报错或取消都不能抹掉用量。
+		if budget != nil && resp != nil {
+			if budgetErr := budget.addTokens(responseTokenUsage(req, resp)); budgetErr != nil {
+				return nil, false, budgetErr
+			}
+		}
 		if err == nil && ctx.Err() != nil {
 			return nil, false, ctx.Err()
 		}
 		if err == nil {
 			err = validateModelOutput(resp, false)
-		}
-		if err == nil && resp != nil {
-			if budget := executionBudgetFromContext(ctx); budget != nil {
-				if err = budget.addTokens(responseTokenUsage(req, resp)); err != nil {
-					return nil, false, err
-				}
-			}
 		}
 		return resp, false, err
 	}
@@ -311,20 +311,23 @@ streamLoop:
 	for {
 		// 某些 provider 在取消后不会及时关闭响应流；不能用 range 等待其关闭，
 		// 否则上层取消请求会被上游连接生命周期拖住。
-		if err := ctx.Err(); err != nil {
-			return nil, false, err
+		if ctx.Err() != nil {
+			break streamLoop
 		}
 		var delta llmcore.LLMDelta
 		var ok bool
 		select {
 		case <-ctx.Done():
-			return nil, false, ctx.Err()
+			break streamLoop
 		case delta, ok = <-deltas:
 			if !ok {
 				break streamLoop
 			}
 		}
 		if delta.Error != "" {
+			if delta.Usage != nil {
+				all = append(all, llmcore.LLMDelta{Usage: delta.Usage})
+			}
 			if streamErr == nil {
 				streamErr = delta.Cause
 				if streamErr == nil {
@@ -340,6 +343,13 @@ streamLoop:
 			a.emitEvent(ctx, model.NewMessageDeltaEvent(messageID, delta.ContentText, sequence))
 		}
 	}
+	// 流式 usage 是本次调用的累计值，只结算一次。中断时也保留已收到的用量。
+	resp := llmcore.MergeDeltas(a.llm.ModelName(), all)
+	if budget != nil && len(all) > 0 {
+		if err := budget.addTokens(responseTokenUsage(req, resp)); err != nil {
+			return nil, false, err
+		}
+	}
 	if streamErr != nil {
 		return nil, false, fmt.Errorf("LLM 流式调用失败: %w", streamErr)
 	}
@@ -348,14 +358,8 @@ streamLoop:
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	resp := llmcore.MergeDeltas(a.llm.ModelName(), all)
 	if err := validateModelOutput(resp, true); err != nil {
 		return nil, false, err
-	}
-	if budget := executionBudgetFromContext(ctx); budget != nil {
-		if err := budget.addTokens(responseTokenUsage(req, resp)); err != nil {
-			return nil, false, err
-		}
 	}
 	if publishDeltas && hasText && resp.FinishReason == llmcore.FinishReasonStop && strings.TrimSpace(resp.Message.ContentText) != "" {
 		a.emitEvent(ctx, model.NewMessageDoneEvent(messageID, resp.Message.ContentText, resp.FinishReason))

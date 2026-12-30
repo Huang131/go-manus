@@ -14,7 +14,17 @@ export default function Page() {
   const router = useRouter()
   const chatInputRef = useRef<ChatInputRef>(null)
   const [sending, setSending] = useState(false)
-  const pendingSendRef = useRef<(PendingSend & {sessionId?: string}) | null>(null)
+  const pendingSendRef = useRef<PendingSend | null>(null)
+  const draftSessionRef = useRef<Promise<string> | null>(null)
+
+  // 上传和创建 Run 必须在同一会话中。首次选文件或发送时再创建，失败后允许重试。
+  const ensureSession = () => {
+    draftSessionRef.current ??= sessionApi.createSession().then(session => session.id).catch(error => {
+      draftSessionRef.current = null
+      throw error
+    })
+    return draftSessionRef.current
+  }
 
   const handleQuestionClick = (question: string) => {
     chatInputRef.current?.setInputText(question)
@@ -27,18 +37,11 @@ export default function Page() {
     const attachments = files.map((file) => file.id)
     try {
       const fingerprint = JSON.stringify({ message, attachments })
-      const pending: NonNullable<typeof pendingSendRef.current> = prepareRunSend(
+      const pending = prepareRunSend(
         pendingSendRef.current, fingerprint, null, null, modelId,
       )
       pendingSendRef.current = pending
-      // 复用本次未确认发送对应的 Session 和 key。Run 创建可能已经在服务端
-      // 成功，只是响应丢失。新的 key 会把重试误当成另一项任务。
-      let sessionId = pending.sessionId
-      if (!sessionId) {
-        const session = await sessionApi.createSession()
-        sessionId = session.id
-        pending.sessionId = sessionId
-      }
+      const sessionId = await ensureSession()
 
       // 创建 Run 后再跳转，避免把用户正文放进地址栏、历史记录和代理日志。
       await runApi.create(sessionId, message, attachments, modelId, pending.key)
@@ -46,7 +49,7 @@ export default function Page() {
       router.push(`/sessions/${sessionId}`)
       
     } catch (error) {
-      if (!pendingSendRef.current?.sessionId || modelRejected(error)) pendingSendRef.current = null
+      if (!draftSessionRef.current || modelRejected(error)) pendingSendRef.current = null
       const errorMessage = error instanceof Error ? error.message : '创建会话失败'
       toast.error(errorMessage)
       setSending(false)
@@ -67,6 +70,7 @@ export default function Page() {
           {/* 对话框 */}
           <ChatInput
             ref={chatInputRef}
+            ensureSession={ensureSession}
             className="mb-4 sm:mb-6"
             onSend={handleSend}
             disabled={sending}

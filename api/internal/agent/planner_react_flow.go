@@ -26,6 +26,7 @@ type PlannerReActFlow struct {
 	status    FlowStatus
 	plan      *model.Plan
 	failure   error
+	summary   string // 仅在总结完整时写入，适配器等事件通道关闭后读取。
 	sessionID string
 	settings  settings.AgentSettings
 	llm       llm.LLM
@@ -428,6 +429,15 @@ func (f *PlannerReActFlow) handleUpdating(ctx context.Context, ch chan<- model.B
 				f.setStatus(FlowStatusCancelled)
 				return true
 			}
+			// 旧计划可以兜底格式错误，但不能绕过整条 Run 的资源上限。
+			if errors.Is(err, ErrRunBudgetExceeded) {
+				f.setFailure(err)
+				if !f.emitEvent(ctx, ch, model.NewErrorEvent(err.Error())) {
+					return true
+				}
+				f.setStatus(FlowStatusFailed)
+				return false
+			}
 			logger.WarnContext(ctx, "Planner 更新计划失败", logger.Err(err))
 		} else {
 			f.setPlan(updatedPlan)
@@ -460,10 +470,10 @@ func (f *PlannerReActFlow) handleSummarizing(ctx context.Context, ch chan<- mode
 			}
 			f.setStatus(FlowStatusFailed)
 			return false
-		} else {
-			if !emitted && !f.emitEvent(ctx, ch, model.NewMessageEvent(model.RoleAssistant, summary)) {
-				return true
-			}
+		}
+		f.summary = summary
+		if !emitted && !f.emitEvent(ctx, ch, model.NewMessageEvent(model.RoleAssistant, summary)) {
+			return true
 		}
 	} else {
 		logger.WarnContext(ctx, "跳过空步骤计划的总结阶段",

@@ -38,7 +38,7 @@ type executorLeaseStoreStub struct {
 	finishedFence int64
 }
 
-func (s *executorLeaseStoreStub) ClaimExecution(_ context.Context, runID, owner string, _ time.Duration) (*model.Run, bool, error) {
+func (s *executorLeaseStoreStub) ClaimExecution(_ context.Context, target model.ExecutionTarget, owner string, _ time.Duration) (*model.Run, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.claimed {
@@ -47,7 +47,7 @@ func (s *executorLeaseStoreStub) ClaimExecution(_ context.Context, runID, owner 
 	s.claimed = true
 	s.claimOwner = owner
 	s.claimFence = 1
-	return &model.Run{ID: runID, SessionID: "session-1", Status: model.RunStatusRunning, ExecutionOwner: owner, ExecutionFence: s.claimFence, SettingsSnapshot: settings.AgentSettings{MaxIterations: 10, MaxRetries: 3, MaxSearchResults: 10}}, true, nil
+	return &model.Run{ID: target.RunID, SessionID: "session-1", Status: model.RunStatusRunning, ExecutionOwner: owner, ExecutionFence: s.claimFence, SettingsSnapshot: settings.AgentSettings{MaxIterations: 10, MaxRetries: 3, MaxSearchResults: 10}}, true, nil
 }
 
 func (s *executorLeaseStoreStub) RenewExecution(_ context.Context, runID, owner string, fence int64, _ time.Duration) (bool, error) {
@@ -499,7 +499,7 @@ func TestRunExecutorPassesAttachmentContextsToEngine(t *testing.T) {
 		engine,
 	)
 	contexts := []attachment.FileContext{{Filename: "report.txt", Content: "正文"}}
-	handle, err := executor.Start(context.Background(), "run-1", nil, contexts)
+	handle, err := executor.Start(context.Background(), pendingTarget("run-1"), nil, contexts)
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -522,7 +522,7 @@ func TestRunExecutorScopesAttachmentToolToCurrentContexts(t *testing.T) {
 	executor := NewRunExecutor(&executorStoreStub{}, &executorToolProviderStub{set: &executorToolSetStub{released: make(chan struct{})}}, engine)
 	executor.SetAttachmentReader(attachmentReaderForRunStub{})
 	contexts := []attachment.FileContext{{FileID: "selected-file", Filename: "selected.txt"}}
-	handle, err := executor.Start(context.Background(), "run-1", nil, contexts)
+	handle, err := executor.Start(context.Background(), pendingTarget("run-1"), nil, contexts)
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -553,7 +553,7 @@ func TestRunExecutorDuplicateStartReusesInFlightHandle(t *testing.T) {
 		err    error
 	}, 1)
 	go func() {
-		handle, err := executor.Start(context.Background(), "run-1", nil)
+		handle, err := executor.Start(context.Background(), pendingTarget("run-1"), nil)
 		firstResult <- struct {
 			handle *RunExecutionHandle
 			err    error
@@ -565,7 +565,7 @@ func TestRunExecutorDuplicateStartReusesInFlightHandle(t *testing.T) {
 		t.Fatal("first Start() did not reach persistence")
 	}
 
-	second, err := executor.Start(context.Background(), "run-1", nil)
+	second, err := executor.Start(context.Background(), pendingTarget("run-1"), nil)
 	if err != nil {
 		t.Fatalf("duplicate Start() error = %v, want shared handle", err)
 	}
@@ -592,7 +592,7 @@ func TestRunExecutorDuplicateStartCompletesSharedHandleWhenInitialStartFails(t *
 
 	firstResult := make(chan error, 1)
 	go func() {
-		_, err := executor.Start(context.Background(), "run-1", nil)
+		_, err := executor.Start(context.Background(), pendingTarget("run-1"), nil)
 		firstResult <- err
 	}()
 	select {
@@ -601,7 +601,7 @@ func TestRunExecutorDuplicateStartCompletesSharedHandleWhenInitialStartFails(t *
 		t.Fatal("first Start() did not reach persistence")
 	}
 
-	shared, err := executor.Start(context.Background(), "run-1", nil)
+	shared, err := executor.Start(context.Background(), pendingTarget("run-1"), nil)
 	if err != nil || shared == nil {
 		t.Fatalf("duplicate Start() = %#v, %v, want shared handle", shared, err)
 	}
@@ -637,7 +637,7 @@ func TestRunExecutorSuccessReleasesToolsBeforePersistingTerminal(t *testing.T) {
 	engine := &executorEngineStub{result: RunExecutionResult{Kind: RunExecutionSucceeded}}
 	executor := NewRunExecutor(store, &executorToolProviderStub{set: toolSet}, engine)
 
-	handle, err := executor.Start(context.Background(), "run-1", []llmcore.Message{{Role: model.RoleUser, ContentText: "hello"}})
+	handle, err := executor.Start(context.Background(), pendingTarget("run-1"), []llmcore.Message{{Role: model.RoleUser, ContentText: "hello"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -663,7 +663,7 @@ func TestRunExecutorClaimsAndRenewsExecutionLease(t *testing.T) {
 	executor.leaseTTL = 30 * time.Millisecond
 	executor.persistenceTimeout = time.Second
 
-	handle, err := executor.Start(context.Background(), "run-1", nil)
+	handle, err := executor.Start(context.Background(), pendingTarget("run-1"), nil)
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -693,7 +693,7 @@ func TestRunExecutorBoundsTerminalPersistenceAfterCancelledExecution(t *testing.
 		engine,
 	)
 
-	handle, err := executor.Start(parentCtx, "run-1", nil)
+	handle, err := executor.Start(parentCtx, pendingTarget("run-1"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -729,7 +729,7 @@ func TestRunExecutorUsesFreshContextToReconcilePersistenceTimeout(t *testing.T) 
 	)
 	executor.persistenceTimeout = 5 * time.Millisecond
 
-	handle, err := executor.Start(context.Background(), "run-1", nil)
+	handle, err := executor.Start(context.Background(), pendingTarget("run-1"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -758,7 +758,7 @@ func TestRunExecutorCancelDuringToolAcquisitionDoesNotStartEngine(t *testing.T) 
 		err    error
 	}, 1)
 	go func() {
-		handle, err := executor.Start(context.Background(), "run-1", nil)
+		handle, err := executor.Start(context.Background(), pendingTarget("run-1"), nil)
 		startResult <- struct {
 			handle *RunExecutionHandle
 			err    error
@@ -820,7 +820,7 @@ func TestRunExecutorDoesNotAdmitEngineWhileCancellationIsPersisting(t *testing.T
 		err    error
 	}, 1)
 	go func() {
-		handle, err := executor.Start(context.Background(), "run-1", nil)
+		handle, err := executor.Start(context.Background(), pendingTarget("run-1"), nil)
 		startResult <- struct {
 			handle *RunExecutionHandle
 			err    error
@@ -875,7 +875,7 @@ func TestRunExecutorParentCancellationDuringToolAcquisitionReconcilesRun(t *test
 		err    error
 	}, 1)
 	go func() {
-		handle, err := executor.Start(parentCtx, "run-1", nil)
+		handle, err := executor.Start(parentCtx, pendingTarget("run-1"), nil)
 		startResult <- struct {
 			handle *RunExecutionHandle
 			err    error
@@ -923,7 +923,7 @@ func TestRunExecutorRetriesParentCancellationCompensation(t *testing.T) {
 		err    error
 	}, 1)
 	go func() {
-		handle, err := executor.Start(parentCtx, "run-1", nil)
+		handle, err := executor.Start(parentCtx, pendingTarget("run-1"), nil)
 		startResult <- struct {
 			handle *RunExecutionHandle
 			err    error
@@ -977,7 +977,7 @@ func TestRunExecutorPassesEventPublisherToEngine(t *testing.T) {
 		publisher,
 	)
 
-	handle, err := executor.Start(context.Background(), "run-1", nil)
+	handle, err := executor.Start(context.Background(), pendingTarget("run-1"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1000,7 +1000,7 @@ func TestRunExecutorMarksOnlyTerminalStreamsCompleted(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			publisher := &executorRetentionPublisherStub{marked: make(chan string, 1)}
 			executor := NewRunExecutorWithEventPublisher(&executorStoreStub{}, &executorToolProviderStub{set: &executorToolSetStub{released: make(chan struct{})}}, &executorEngineStub{result: tt.result}, publisher)
-			handle, err := executor.Start(context.Background(), "run-1", nil)
+			handle, err := executor.Start(context.Background(), pendingTarget("run-1"), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1030,7 +1030,7 @@ func TestRunExecutorWaitingPersistsCheckpointAfterEngineExit(t *testing.T) {
 	}}
 	executor := NewRunExecutor(store, &executorToolProviderStub{set: toolSet}, engine)
 
-	handle, err := executor.Start(context.Background(), "run-1", nil)
+	handle, err := executor.Start(context.Background(), pendingTarget("run-1"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1056,7 +1056,7 @@ func TestRunExecutorDoesNotReuseHandleDuringWaitingPersistence(t *testing.T) {
 	toolSet := &executorToolSetStub{released: make(chan struct{})}
 	executor := NewRunExecutor(store, &executorToolProviderStub{set: toolSet}, engine)
 
-	first, err := executor.Start(context.Background(), "run-1", nil)
+	first, err := executor.Start(context.Background(), pendingTarget("run-1"), nil)
 	if err != nil {
 		t.Fatalf("first Start() error = %v", err)
 	}
@@ -1071,7 +1071,7 @@ func TestRunExecutorDoesNotReuseHandleDuringWaitingPersistence(t *testing.T) {
 		err    error
 	}, 1)
 	go func() {
-		handle, startErr := executor.Start(context.Background(), "run-1", nil)
+		handle, startErr := executor.Start(context.Background(), pendingTarget("run-1"), nil)
 		secondResult <- struct {
 			handle *RunExecutionHandle
 			err    error
@@ -1124,7 +1124,7 @@ func TestRunExecutorReconcilesWaitingPersistenceFailure(t *testing.T) {
 	}}
 	executor := NewRunExecutor(store, &executorToolProviderStub{set: &executorToolSetStub{released: make(chan struct{})}}, engine)
 
-	handle, err := executor.Start(context.Background(), "run-1", nil)
+	handle, err := executor.Start(context.Background(), pendingTarget("run-1"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1145,7 +1145,7 @@ func TestRunExecutorPanicBecomesFailedAndReleasesTools(t *testing.T) {
 	toolSet := &executorToolSetStub{released: make(chan struct{})}
 	executor := NewRunExecutor(store, &executorToolProviderStub{set: toolSet}, &executorEngineStub{panic: true})
 
-	handle, err := executor.Start(context.Background(), "run-1", nil)
+	handle, err := executor.Start(context.Background(), pendingTarget("run-1"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1210,7 +1210,7 @@ func TestRunExecutorReconcilesCancellationAfterLateEngineResult(t *testing.T) {
 	engine := &executorEngineStub{result: RunExecutionResult{Kind: RunExecutionSucceeded}}
 	executor := NewRunExecutor(store, &executorToolProviderStub{set: &executorToolSetStub{released: make(chan struct{})}}, engine)
 
-	handle, err := executor.Start(context.Background(), "run-1", nil)
+	handle, err := executor.Start(context.Background(), pendingTarget("run-1"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1246,7 +1246,7 @@ func TestRunExecutorToolAcquisitionFailureReconcilesStartedRun(t *testing.T) {
 		&executorEngineStub{},
 	)
 
-	if _, err := executor.Start(context.Background(), "run-1", nil); err == nil {
+	if _, err := executor.Start(context.Background(), pendingTarget("run-1"), nil); err == nil {
 		t.Fatal("Start() error = nil, want tool acquisition error")
 	}
 	if got, want := store.events(), []string{"start", "request_cancel", "reconcile"}; !reflect.DeepEqual(got, want) {
@@ -1262,7 +1262,7 @@ func TestRunExecutorRetriesStartCompensationAfterTransientCancelFailure(t *testi
 		&executorEngineStub{},
 	)
 
-	if _, err := executor.Start(context.Background(), "run-1", nil); err == nil {
+	if _, err := executor.Start(context.Background(), pendingTarget("run-1"), nil); err == nil {
 		t.Fatal("Start() error = nil, want tool acquisition error")
 	}
 
@@ -1282,7 +1282,7 @@ func TestRunExecutorRetriesStartCompensationAfterTransientReconciliationFailure(
 		&executorEngineStub{},
 	)
 
-	if _, err := executor.Start(context.Background(), "run-1", nil); err == nil {
+	if _, err := executor.Start(context.Background(), pendingTarget("run-1"), nil); err == nil {
 		t.Fatal("Start() error = nil, want tool acquisition error")
 	}
 
@@ -1302,7 +1302,7 @@ func TestRunExecutorReconcilesRunWhenStartReportsPostTransitionError(t *testing.
 		&executorEngineStub{},
 	)
 
-	if _, err := executor.Start(context.Background(), "run-1", nil); err == nil {
+	if _, err := executor.Start(context.Background(), pendingTarget("run-1"), nil); err == nil {
 		t.Fatal("Start() error = nil, want post-transition store error")
 	}
 	if store.status != model.RunStatusCancelled {
@@ -1321,7 +1321,7 @@ func TestRunExecutorNilToolSetReconcilesStartedRun(t *testing.T) {
 		&executorEngineStub{},
 	)
 
-	if _, err := executor.Start(context.Background(), "run-1", nil); err == nil {
+	if _, err := executor.Start(context.Background(), pendingTarget("run-1"), nil); err == nil {
 		t.Fatal("Start() error = nil, want nil tool set error")
 	}
 	if got, want := store.events(), []string{"start", "request_cancel", "reconcile"}; !reflect.DeepEqual(got, want) {
@@ -1333,7 +1333,7 @@ func TestRunExecutorRemovesControlWhenTerminalPersistenceFails(t *testing.T) {
 	store := &executorStoreStub{finishErr: errors.New("database unavailable")}
 	executor := NewRunExecutor(store, &executorToolProviderStub{set: &executorToolSetStub{released: make(chan struct{})}}, &executorEngineStub{result: RunExecutionResult{Kind: RunExecutionSucceeded}})
 
-	handle, err := executor.Start(context.Background(), "run-1", nil)
+	handle, err := executor.Start(context.Background(), pendingTarget("run-1"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1368,7 +1368,7 @@ func TestRunExecutorShutdownCancelsAndWaitsForActiveRun(t *testing.T) {
 		&executorToolProviderStub{set: &executorToolSetStub{released: make(chan struct{})}},
 		engine,
 	)
-	if _, err := executor.Start(context.Background(), "run-1", nil); err != nil {
+	if _, err := executor.Start(context.Background(), pendingTarget("run-1"), nil); err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
 	select {
@@ -1384,7 +1384,7 @@ func TestRunExecutorShutdownCancelsAndWaitsForActiveRun(t *testing.T) {
 	if got := store.status; got != model.RunStatusInterrupted {
 		t.Fatalf("run status after Shutdown = %q, want %q", got, model.RunStatusInterrupted)
 	}
-	if _, err := executor.Start(context.Background(), "run-2", nil); err == nil {
+	if _, err := executor.Start(context.Background(), pendingTarget("run-2"), nil); err == nil {
 		t.Fatal("Start() after Shutdown should fail")
 	}
 }
@@ -1407,7 +1407,7 @@ func TestRunExecutorShutdownDuringToolAcquisitionPersistsInterrupted(t *testing.
 	executor := NewRunExecutor(store, provider, &executorEngineStub{})
 	startDone := make(chan error, 1)
 	go func() {
-		handle, err := executor.Start(context.Background(), "run-1", nil)
+		handle, err := executor.Start(context.Background(), pendingTarget("run-1"), nil)
 		if err == nil {
 			err = handle.Wait(context.Background())
 		}
@@ -1454,7 +1454,7 @@ func TestRunExecutorRenewalTimeoutFitsBeforeLeaseExpiry(t *testing.T) {
 	executor := NewRunExecutor(store, &executorToolProviderStub{set: &executorToolSetStub{released: make(chan struct{})}}, &executorEngineStub{waitForCancel: true})
 	executor.leaseTTL = 90 * time.Millisecond
 	executor.persistenceTimeout = time.Second
-	handle, err := executor.Start(context.Background(), "run-1", nil)
+	handle, err := executor.Start(context.Background(), pendingTarget("run-1"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1488,7 +1488,7 @@ func TestRunExecutorPublishesWaitOnlyAfterCheckpointCommit(t *testing.T) {
 			store := &executorStoreStub{waitingErr: tc.err}
 			engine := &executorEngineStub{result: RunExecutionResult{Kind: RunExecutionWaitingInput, Question: &model.RunMessage{ID: "question"}}}
 			executor := NewRunExecutorWithEventPublisher(store, &executorToolProviderStub{set: &executorToolSetStub{released: make(chan struct{})}}, engine, checkpointPublisher{store})
-			handle, err := executor.Start(context.Background(), "run-1", nil)
+			handle, err := executor.Start(context.Background(), pendingTarget("run-1"), nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1502,24 +1502,31 @@ func TestRunExecutorPublishesWaitOnlyAfterCheckpointCommit(t *testing.T) {
 	}
 }
 
-type cancelledDuringFinishStore struct{ executorLeaseStoreStub }
+type cancelledDuringFinishStore struct {
+	executorLeaseStoreStub
+	saved RunExecutionResult
+}
 
 func (s *cancelledDuringFinishStore) FinishWithLease(ctx context.Context, runID string, result RunExecutionResult, owner string, fence int64) error {
 	if result.Kind == RunExecutionSucceeded {
 		return ErrExecutionCancelRequested
 	}
+	s.saved = result
 	return s.executorLeaseStoreStub.FinishWithLease(ctx, runID, result, owner, fence)
 }
 
 func TestRunExecutorConvergesRemoteCancelWithOriginalFence(t *testing.T) {
 	store := &cancelledDuringFinishStore{}
-	engine := &executorEngineStub{result: RunExecutionResult{Kind: RunExecutionSucceeded, Text: "过期结果"}}
+	engine := &executorEngineStub{result: RunExecutionResult{Kind: RunExecutionSucceeded, Text: "过期结果", Snapshot: model.RunExecutionSnapshot{Budget: model.RunExecutionBudget{TotalTokens: 3200}}}}
 	executor := NewRunExecutor(store, &executorToolProviderStub{set: &executorToolSetStub{released: make(chan struct{})}}, engine)
-	handle, err := executor.Start(context.Background(), "run-1", nil)
+	handle, err := executor.Start(context.Background(), pendingTarget("run-1"), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitExecutorDone(t, handle)
+	if store.saved.Snapshot.Budget.TotalTokens != 3200 || store.saved.Text != "" {
+		t.Fatalf("saved=%+v", store.saved)
+	}
 	if store.status != model.RunStatusCancelled || store.finishedOwner != executor.ownerID || store.finishedFence != store.claimFence {
 		t.Fatalf("status = %s, owner = %s, fence = %d", store.status, store.finishedOwner, store.finishedFence)
 	}
@@ -1532,7 +1539,7 @@ func TestRunExecutorFencesToolAcquisitionFailure(t *testing.T) {
 	store := &executorLeaseStoreStub{}
 	acquireErr := errors.New("tool provider unavailable")
 	executor := NewRunExecutor(store, &executorToolProviderStub{err: acquireErr}, &executorEngineStub{})
-	if _, err := executor.Start(context.Background(), "run-1", nil); !errors.Is(err, acquireErr) {
+	if _, err := executor.Start(context.Background(), pendingTarget("run-1"), nil); !errors.Is(err, acquireErr) {
 		t.Fatalf("Start() error = %v, want %v", err, acquireErr)
 	}
 	if got := store.events(); !reflect.DeepEqual(got, []string{"finish:failed"}) || store.finishedOwner != executor.ownerID || store.finishedFence != store.claimFence {
@@ -1571,4 +1578,8 @@ func TestRunExecutorCancelWhilePublishingCommittedWait(t *testing.T) {
 	if run.Status != model.RunStatusCancelled {
 		t.Fatalf("cancelling committed wait returned %s, want cancelled", run.Status)
 	}
+}
+
+func pendingTarget(id string) model.ExecutionTarget {
+	return model.ExecutionTarget{RunID: id, Status: model.RunStatusPending}
 }

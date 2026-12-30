@@ -19,6 +19,9 @@ import (
 // ErrA2AInitializationSuperseded 表示初始化结果已被后续清理操作废弃。
 var ErrA2AInitializationSuperseded = errors.New("A2A 初始化已被清理操作废弃")
 
+// ErrNotDispatched 表示调用在本地被拒绝，远程 Agent 没有收到任务。
+var ErrNotDispatched = errors.New("A2A 任务未发送")
+
 // A2AServerConfig A2A 服务器配置。
 type A2AServerConfig struct {
 	ID      string // 唯一标识
@@ -195,10 +198,10 @@ func (m *A2AClientManager) GetAgentCards() map[string]*A2AAgentCard {
 // 返回 *A2AResult；传输/协议错误以 error 返回，Agent 业务结果在 result 中。
 func (m *A2AClientManager) Invoke(ctx context.Context, agentID string, query string) (*A2AResult, error) {
 	if query == "" {
-		return nil, fmt.Errorf("任务内容不能为空")
+		return nil, fmt.Errorf("%w: 任务内容不能为空", ErrNotDispatched)
 	}
 	if len(query) > maxA2AMessageBytes {
-		return nil, fmt.Errorf("任务内容过长（超过 %d 字节）", maxA2AMessageBytes)
+		return nil, fmt.Errorf("%w: 任务内容过长（超过 %d 字节）", ErrNotDispatched, maxA2AMessageBytes)
 	}
 
 	// 在锁内取端点副本后立即释放锁，避免与 Cleanup 竞态（修复 A8）。
@@ -212,10 +215,10 @@ func (m *A2AClientManager) Invoke(ctx context.Context, agentID string, query str
 	m.mu.RUnlock()
 
 	if !ok {
-		return nil, fmt.Errorf("该远程 Agent 不存在")
+		return nil, fmt.Errorf("%w: 该远程 Agent 不存在", ErrNotDispatched)
 	}
 	if endpoint == "" {
-		return nil, fmt.Errorf("该远程 Agent 调用端点不存在")
+		return nil, fmt.Errorf("%w: 该远程 Agent 调用端点不存在", ErrNotDispatched)
 	}
 
 	logger.Info("调用远程 Agent",
@@ -241,7 +244,7 @@ func (m *A2AClientManager) Invoke(ctx context.Context, agentID string, query str
 	// 有任务则轮询直到终态。
 	task, err := m.pollUntilSettled(ctx, client, endpoint, result.Task)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("无法确认远程任务 %s 的结果: %w", result.Task.ID, err)
 	}
 	return &A2AResult{Task: task}, nil
 }

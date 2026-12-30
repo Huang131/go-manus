@@ -43,26 +43,20 @@ func (a *PlannerEngineAdapter) Execute(ctx context.Context, input service.RunExe
 		return service.RunExecutionResult{Kind: service.RunExecutionFailed, Error: fmt.Errorf("run has no user message")}, nil
 	}
 
-	var lastAssistant string
-	for event := range flow.Invoke(ctx, &TaskInput{Message: *message, AttachmentContexts: input.AttachmentContexts}) {
+	// 让进行中的模型和工具调用也能收到 Run 剩余时间的限制。
+	runCtx, cancel := context.WithDeadlineCause(ctx, budget.deadline(), errRunDurationExceeded)
+	defer cancel()
+	for event := range flow.Invoke(runCtx, &TaskInput{Message: *message, AttachmentContexts: input.AttachmentContexts}) {
 		// 执行器提交问题和检查点后再发布 wait，避免用户抢先回答。
 		if event == nil || event.GetType() == model.EventTypeWait {
 			continue
 		}
 		if input.EventPublisher != nil {
 			// UI 回放允许缺少过程事件，检查点和终态仍由执行器单独持久化。
-			if err := input.EventPublisher.Publish(ctx, input.RunID, event); err != nil {
+			if err := input.EventPublisher.Publish(runCtx, input.RunID, event); err != nil {
 				logger.WarnContext(ctx, "发布 Run 事件失败", logger.String("run_id", input.RunID),
 					logger.String("event_type", string(event.GetType())), logger.Err(err))
 			}
-		}
-		if messageEvent, ok := event.(*model.MessageEvent); ok && messageEvent.Role == model.RoleAssistant {
-			lastAssistant = messageEvent.Message
-		}
-		// 流式消息没有普通 message 事件；完成事件携带聚合正文，须作为终态消息持久化，
-		// 这样流式展示与刷新后的历史恢复才能使用完全相同的内容。
-		if messageDone, ok := event.(*model.MessageDoneEvent); ok {
-			lastAssistant = messageDone.Content
 		}
 	}
 	plan := flow.GetPlan()
@@ -73,6 +67,14 @@ func (a *PlannerEngineAdapter) Execute(ctx context.Context, input service.RunExe
 		}
 		return result, nil
 	}
+	// 上游取消优先。再核对耗时，防止最后一次调用在超时通知送达前返回成功。
+	if ctx.Err() == nil && (context.Cause(runCtx) == errRunDurationExceeded || !time.Now().Before(budget.deadline())) {
+		return withBudget(service.RunExecutionResult{
+			Kind:     service.RunExecutionFailed,
+			Snapshot: snapshotFromPlan(plan, input.Snapshot),
+			Error:    errRunDurationExceeded,
+		})
+	}
 	if ctx.Err() != nil || flow.GetStatus() == FlowStatusCancelled {
 		return withBudget(service.RunExecutionResult{Kind: service.RunExecutionCancelled, Snapshot: snapshotFromPlan(plan, input.Snapshot)})
 	}
@@ -80,7 +82,7 @@ func (a *PlannerEngineAdapter) Execute(ctx context.Context, input service.RunExe
 		return withBudget(service.RunExecutionResult{
 			Kind:     service.RunExecutionFailed,
 			Snapshot: snapshotFromPlan(plan, input.Snapshot),
-			Text:     lastAssistant,
+			Text:     flow.summary,
 			Error:    flow.Failure(),
 		})
 	}
@@ -94,7 +96,7 @@ func (a *PlannerEngineAdapter) Execute(ctx context.Context, input service.RunExe
 	return withBudget(service.RunExecutionResult{
 		Kind:     service.RunExecutionSucceeded,
 		Snapshot: snapshotFromPlan(plan, input.Snapshot),
-		Text:     lastAssistant,
+		Text:     flow.summary,
 	})
 }
 
